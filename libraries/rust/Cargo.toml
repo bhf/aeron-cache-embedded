@@ -15,7 +15,13 @@ tokio = { version = "1.0", features = ["full"], optional = true }
 # Aeron client (wraps the Aeron C client; supports response channels) for the gateway transport.
 # Optional: only built with the `aeron` feature, so pure-Rust consumers (HTTP+WS and
 # bidi transports) need no C toolchain / bindgen / rusteron.
-rusteron-client = { version = "0.2", optional = true }
+#
+# Pinned to =0.2.5 — the version this crate's lockfile and CI build against on stable.
+# Later 0.2.x / 0.3.x pull a `rusteron-code-gen` that uses the nightly-only
+# `std::hint::cold_path`, so a consumer resolving `"0.2"` freshly (a dependency's lock
+# is ignored by its consumers) would fail to build on stable. Bump deliberately once a
+# newer rusteron builds on stable.
+rusteron-client = { version = "=0.2.5", optional = true }
 
 [features]
 # The Aeron SBE gateway transport is enabled by default to preserve existing behaviour.
