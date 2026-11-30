@@ -1,3 +1,4 @@
+#![cfg(feature = "aeron")]
 //! End-to-end tests for the Aeron gateway transport over IPC (`TransportMedia::Ipc`) against a real
 //! gateway.
 //!

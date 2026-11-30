@@ -11,11 +11,14 @@ pub mod embedded_counter_cache;
 pub use embedded_counter_cache::EmbeddedCounterCache;
 
 // Generated SBE codecs for the Aeron gateway wire protocol (from sbe/gateway-schema.xml).
+#[cfg(feature = "aeron")]
 #[allow(dead_code)]
 pub mod gateway_messages;
 
-// Aeron gateway transport (SBE over Aeron response channels).
+// Aeron gateway transport (SBE over Aeron response channels). Requires the `aeron` feature.
+#[cfg(feature = "aeron")]
 pub mod gateway;
+#[cfg(feature = "aeron")]
 pub use gateway::{AeronGatewayClient, TransportMedia};
 
 // Bidirectional WebSocket transport (JSON over a single /api/ws/v1/bidi connection).

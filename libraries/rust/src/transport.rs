@@ -231,10 +231,13 @@ impl CacheTransport for AeronCacheClient {
 
 // ------------------------------------------------------------------ Aeron gateway transport
 
+#[cfg(feature = "aeron")]
 use crate::gateway::{AeronGatewayClient, GatewaySubscription};
 
+#[cfg(feature = "aeron")]
 impl CacheSubscription for GatewaySubscription {}
 
+#[cfg(feature = "aeron")]
 impl CacheTransport for AeronGatewayClient {
     fn put_item(&self, cache_id: &str, key: &str, value: &str) -> Result<PutItemResponse, Box<dyn Error>> {
         self.put_item(cache_id, key, value)
