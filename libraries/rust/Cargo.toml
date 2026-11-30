@@ -13,7 +13,16 @@ tungstenite = { version = "0.19", features = ["rustls-tls-native-roots"] }
 url = "2.4"
 tokio = { version = "1.0", features = ["full"], optional = true }
 # Aeron client (wraps the Aeron C client; supports response channels) for the gateway transport.
-rusteron-client = "0.2"
+# Optional: only built with the `aeron` feature, so pure-Rust consumers (HTTP+WS and
+# bidi transports) need no C toolchain / bindgen / rusteron.
+rusteron-client = { version = "0.2", optional = true }
+
+[features]
+# The Aeron SBE gateway transport is enabled by default to preserve existing behaviour.
+# Build with `default-features = false` for only the pure-Rust HTTP+WS and bidi
+# transports (no rusteron, no C toolchain).
+default = ["aeron"]
+aeron = ["dep:rusteron-client"]
 
 [lib]
 name = "aeron_cache_embedded_client"

@@ -1,3 +1,4 @@
+#![cfg(feature = "aeron")]
 //! Long-running client soak — a faithful port of the Java client soak (`CacheSoakTest`).
 //!
 //! Drives a weighted, seeded-random mix of key-value and counter operations through one client

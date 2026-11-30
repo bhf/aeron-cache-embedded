@@ -1,3 +1,4 @@
+#![cfg(feature = "aeron")]
 //! End-to-end tests for the Aeron gateway transport against a real gateway.
 //!
 //! Enabled only when `AERON_GATEWAY_IT=true` is set, so they do not run in the default `cargo test`.
