@@ -129,6 +129,12 @@ where
     let stop_thread = stop.clone();
     set_ws_read_timeout(&mut socket, Duration::from_millis(300));
     let handle = std::thread::spawn(move || {
+        // Full-jitter backoff between reconnect attempts, so many readers that lost the same
+        // backend at once do not all redial on the same tick (a reconnect storm).
+        let mut backoff = crate::backoff::FullJitterBackoff::new(
+            Duration::from_millis(500),
+            Duration::from_secs(30),
+        );
         while !stop_thread.load(Ordering::Acquire) {
             match socket.read_message() {
                 Ok(Message::Text(text)) => on_text(&text),
@@ -142,11 +148,12 @@ where
                     if stop_thread.load(Ordering::Acquire) {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(backoff.next_delay());
                     if let Ok(url) = url::Url::parse(&reconnect_url) {
                         if let Ok((mut s, _)) = tungstenite::connect(url) {
                             set_ws_read_timeout(&mut s, Duration::from_millis(300));
                             socket = s;
+                            backoff.reset();
                         }
                     }
                 }

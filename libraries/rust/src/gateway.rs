@@ -48,6 +48,10 @@ const CONNECTION_HEALTH_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the connection must stay down before the poll thread rebuilds the publication/subscription.
 /// A short blip that Aeron re-forms on its own recovers without a rebuild.
 const RECONNECT_GRACE: Duration = Duration::from_millis(500);
+/// Smallest gap between reconnect actions (warmup probe / rebuild attempt); doubles each attempt.
+const RECONNECT_BACKOFF_BASE: Duration = Duration::from_millis(250);
+/// Upper bound on that gap, so backoff plateaus instead of growing without limit.
+const RECONNECT_BACKOFF_CAP: Duration = Duration::from_secs(5);
 
 // ------------------------------------------------------------------ transport media
 
@@ -996,6 +1000,12 @@ fn supervise(
     let mut shared_ctx = shared.clone();
     let mut state = ConnState::AwaitingInitial;
     let mut last_health = Instant::now();
+    // Full-jitter backoff gating the outbound reconnect actions (rebuild attempt + warmup probe), so
+    // many clients that lost the same gateway at once do not all probe/rebuild on the same tick and
+    // re-storm it. The health check itself keeps running every tick, so recovery is still observed
+    // promptly once the gateway returns. `next_action_at` is the earliest time the next action may fire.
+    let mut backoff = crate::backoff::FullJitterBackoff::new(RECONNECT_BACKOFF_BASE, RECONNECT_BACKOFF_CAP);
+    let mut next_action_at = Instant::now();
     while running.load(Ordering::Acquire) {
         let _ = assembler.poll(
             &subscription,
@@ -1012,7 +1022,10 @@ fn supervise(
             let pub_connected = publication.lock().unwrap().is_connected();
             let fully = pub_connected && subscription.is_connected();
             state = match state {
-                ConnState::AwaitingInitial if fully => ConnState::Connected,
+                ConnState::AwaitingInitial if fully => {
+                    backoff.reset();
+                    ConnState::Connected
+                }
                 ConnState::AwaitingInitial => ConnState::AwaitingInitial,
                 ConnState::Connected if fully => ConnState::Connected,
                 ConnState::Connected => {
@@ -1021,9 +1034,15 @@ fn supervise(
                 }
                 ConnState::LostGrace(_) if fully => {
                     resubscribe_all(&publication, &shared);
+                    backoff.reset();
                     ConnState::Connected
                 }
-                ConnState::LostGrace(since) if since.elapsed() >= RECONNECT_GRACE => {
+                // Grace elapsed: rebuild, but only once the backoff gate opens so repeated rebuilds
+                // stay spread out under sustained failure.
+                ConnState::LostGrace(since)
+                    if since.elapsed() >= RECONNECT_GRACE && Instant::now() >= next_action_at =>
+                {
+                    next_action_at = Instant::now() + backoff.next_delay();
                     shared.received_any.store(false, Ordering::Release);
                     match build_connection(aeron, media, request_endpoint, request_stream_id,
                         response_control, response_stream_id)
@@ -1036,19 +1055,22 @@ fn supervise(
                                 .expect("failed to create fragment assembler");
                             ConnState::Rebuilt
                         }
-                        Err(_) => ConnState::LostGrace(since), // retry on the next health tick
+                        Err(_) => ConnState::LostGrace(since), // retry once the backoff gate reopens
                     }
                 }
                 ConnState::LostGrace(since) => ConnState::LostGrace(since),
                 ConnState::Rebuilt if fully => {
                     resubscribe_all(&publication, &shared);
+                    backoff.reset();
                     ConnState::Connected
                 }
                 ConnState::Rebuilt => ConnState::Rebuilt,
             };
             // While not fully connected, prompt the gateway so it (re)creates our response publication
-            // and the response subscription can form.
-            if !matches!(state, ConnState::Connected) && pub_connected {
+            // and the response subscription can form — gated by the same backoff so the probes from
+            // many clients do not align into a storm.
+            if !matches!(state, ConnState::Connected) && pub_connected && Instant::now() >= next_action_at {
+                next_action_at = Instant::now() + backoff.next_delay();
                 let frame = encode_command(msg::GET_CACHE_STATS, 0, 0, "connection-warmup", "", "", "");
                 let _ = offer_frame(&publication, &frame, Duration::from_millis(50));
             }
