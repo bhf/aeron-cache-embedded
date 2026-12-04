@@ -4,6 +4,9 @@ use std::error::Error;
 use tungstenite::{connect};
 use url::Url;
 
+// Full-jitter exponential backoff shared by the reconnect loops (WS reader + Aeron gateway monitor).
+mod backoff;
+
 pub mod embedded_cache;
 pub use embedded_cache::EmbeddedAeronCache;
 

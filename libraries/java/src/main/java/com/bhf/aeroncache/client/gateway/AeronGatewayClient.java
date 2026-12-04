@@ -39,6 +39,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.LockSupport;
@@ -74,6 +75,11 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
     /** How often the connection monitor checks liveness and, while reconnecting, probes the gateway. */
     private static final long CONNECTION_MONITOR_INTERVAL_MS = 250L;
 
+    /** Smallest gap between warmup probes; the full-jitter window starts here and doubles each attempt. */
+    private static final long RECONNECT_BACKOFF_BASE_MS = 250L;
+    /** Upper bound on the warmup-probe gap, so backoff plateaus instead of growing without limit. */
+    private static final long RECONNECT_BACKOFF_CAP_MS = 5_000L;
+
     private final Aeron aeron;
     private final boolean ownsAeron;
     private final GatewayClient gatewayClient;
@@ -106,6 +112,9 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
     // Connection-monitor state (all touched only on the single-threaded `timeouts` scheduler).
     private volatile boolean everConnected = false;
     private volatile boolean reconnecting = false;
+    // Warmup-probe backoff: consecutive probes while disconnected, and the earliest time the next may fire.
+    private int reconnectAttempts = 0;
+    private long nextWarmupProbeAtNanos = 0L;
 
     // ------------------------------------------------------------------ construction
 
@@ -644,6 +653,8 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
                 everConnected = true;
                 if (reconnecting) {
                     reconnecting = false;
+                    reconnectAttempts = 0;
+                    nextWarmupProbeAtNanos = 0L;
                     resubscribeAll();
                 }
                 return;
@@ -659,8 +670,13 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
                 gatewayClient.requestReconnect();
             }
             // Prompt the gateway to (re)create our response publication so the response subscription
-            // reconnects (mirrors awaitConnected's warmup).
-            if (gatewayClient.isReadyToSend()) {
+            // reconnects (mirrors awaitConnected's warmup). The probe cadence is a full-jitter backoff
+            // so many clients that lost the same gateway at once do not all probe on the same tick and
+            // re-storm it; the liveness check above keeps running at the full monitor cadence, so
+            // recovery is still observed promptly once the gateway returns.
+            if (gatewayClient.isReadyToSend() && System.nanoTime() >= nextWarmupProbeAtNanos) {
+                nextWarmupProbeAtNanos = System.nanoTime()
+                        + TimeUnit.MILLISECONDS.toNanos(nextWarmupBackoffMillis());
                 gatewayClient.getStats("connection-warmup");
             }
         } catch (Throwable t) {
@@ -679,6 +695,18 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
             offer(() -> gatewayClient.subscribe(reg.correlationId, List.of(reg.cacheId),
                     reg.sendSnapshot, reg.counters, reg.mode, reg.key), null);
         }
+    }
+
+    /**
+     * Full-jitter capped exponential backoff for the warmup probe: a uniform random delay in
+     * {@code [0, min(cap, base*2^attempt)]}, advancing the attempt counter. Called only on the
+     * single-threaded {@code timeouts} scheduler, so the counter needs no synchronization.
+     */
+    private long nextWarmupBackoffMillis() {
+        final int attempt = Math.min(reconnectAttempts, 20);
+        reconnectAttempts = attempt + 1;
+        final long window = Math.min(RECONNECT_BACKOFF_CAP_MS, RECONNECT_BACKOFF_BASE_MS << attempt);
+        return ThreadLocalRandom.current().nextLong(window + 1);
     }
 
     // --- Transport-neutral subscriptions (CacheTransport) ---

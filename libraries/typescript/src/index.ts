@@ -30,6 +30,21 @@ export { AeronBidiClient, BidiError } from './bidi';
 export type { BidiSubscription, WsOp, SubscriptionMode } from './bidi';
 export * from './models';
 
+/** Smallest reconnect delay; the full-jitter window starts here and doubles each failed attempt. */
+const RECONNECT_BASE_MS = 500;
+/** Upper bound on the reconnect delay, so backoff plateaus instead of growing without limit. */
+const RECONNECT_CAP_MS = 30_000;
+
+/**
+ * Full-jitter capped exponential backoff: a uniform random delay in [0, min(cap, base*2^attempt)].
+ * The cap bounds the wait; the randomness decorrelates many clients that lost the same server at once,
+ * so they do not all reconnect on the same tick and re-storm it.
+ */
+function nextReconnectDelayMs(attempt: number): number {
+    const window = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** Math.min(attempt, 20));
+    return Math.floor(Math.random() * (window + 1));
+}
+
 export class AeronCacheClient {
     private baseUrl: string;
     private wsUrl: string;
@@ -337,6 +352,8 @@ export class AeronCacheClient {
         let ws: WebSocket | null = null;
         let isClosed = false;
         let reconnectTimeout: any = null;
+        // Consecutive failed reconnects, driving the backoff window; reset to 0 once a socket opens.
+        let reconnectAttempts = 0;
         const wsUrl = `${this.wsUrl.replace(/\/$/, '')}${path}`;
 
         const connect = () => {
@@ -345,6 +362,7 @@ export class AeronCacheClient {
             ws = new WebSocket(wsUrl);
 
             ws.onopen = () => {
+                reconnectAttempts = 0;
                 if (onStatusChange) onStatusChange('Connected');
             };
 
@@ -364,7 +382,7 @@ export class AeronCacheClient {
             ws.onclose = () => {
                 if (onStatusChange) onStatusChange('Disconnected');
                 if (!isClosed) {
-                    reconnectTimeout = setTimeout(connect, 5000);
+                    reconnectTimeout = setTimeout(connect, nextReconnectDelayMs(reconnectAttempts++));
                 }
             };
         };

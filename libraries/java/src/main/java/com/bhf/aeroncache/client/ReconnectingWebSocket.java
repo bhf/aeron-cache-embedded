@@ -6,15 +6,24 @@ import java.net.http.WebSocket;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class ReconnectingWebSocket {
+    /** Smallest reconnect delay; the full-jitter window starts here and doubles each failed attempt. */
+    private static final long RECONNECT_BASE_MS = 500L;
+    /** Upper bound on the reconnect delay, so backoff plateaus instead of growing without limit. */
+    private static final long RECONNECT_CAP_MS = 30_000L;
+
     private final HttpClient httpClient;
     private final URI uri;
     private final WebSocket.Listener listener;
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
+    // Consecutive failed (re)connect attempts, driving the backoff window; reset to 0 once a socket opens.
+    private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
     private WebSocket webSocket;
 
     public ReconnectingWebSocket(HttpClient httpClient, URI uri, WebSocket.Listener listener) {
@@ -40,7 +49,18 @@ public class ReconnectingWebSocket {
 
     private void scheduleReconnect() {
         if (isClosed.get()) return;
-        scheduler.schedule(this::connect, 5, TimeUnit.SECONDS);
+        scheduler.schedule(this::connect, nextBackoffMillis(reconnectAttempts.getAndIncrement()),
+                TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Full-jitter capped exponential backoff: a uniform random delay in {@code [0, min(cap, base*2^attempt)]}.
+     * The cap bounds the wait; the randomness decorrelates many clients that lost the same server at once,
+     * so they do not all reconnect on the same tick and re-storm it.
+     */
+    private static long nextBackoffMillis(int attempt) {
+        final long window = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS << Math.min(attempt, 20));
+        return ThreadLocalRandom.current().nextLong(window + 1);
     }
 
     public void close() {
@@ -54,6 +74,7 @@ public class ReconnectingWebSocket {
     private class InternalListener implements WebSocket.Listener {
         @Override
         public void onOpen(WebSocket webSocket) {
+            reconnectAttempts.set(0);
             listener.onOpen(webSocket);
         }
 

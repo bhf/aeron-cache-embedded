@@ -1,9 +1,25 @@
 import requests
 import json
 import asyncio
+import random
 import aiohttp
 import websockets
 from urllib.parse import urlencode
+
+# Smallest reconnect delay; the full-jitter window starts here and doubles each failed attempt.
+_RECONNECT_BASE_SECONDS = 0.5
+# Upper bound on the reconnect delay, so backoff plateaus instead of growing without limit.
+_RECONNECT_CAP_SECONDS = 30.0
+
+
+def _next_reconnect_delay_seconds(attempt: int) -> float:
+    """
+    Full-jitter capped exponential backoff: a uniform random delay in [0, min(cap, base*2**attempt)].
+    The cap bounds the wait; the randomness decorrelates many clients that lost the same server at once,
+    so they do not all reconnect at the same instant and re-storm it.
+    """
+    window = min(_RECONNECT_CAP_SECONDS, _RECONNECT_BASE_SECONDS * (2 ** min(attempt, 20)))
+    return random.uniform(0, window)
 from .embedded_cache import EmbeddedAeronCache
 from .embedded_counter_cache import EmbeddedCounterCache
 from .embedded_object_cache import EmbeddedObjectCache
@@ -583,9 +599,11 @@ class AeronCacheClient:
 
         uri = f"{self.ws_url.rstrip('/')}{prefix}/{cache_ids}{self._ws_query(keys, mode)}"
 
+        attempt = 0
         while True:
             try:
                 async with websockets.connect(uri) as websocket:
+                    attempt = 0  # connected: clear the backoff window
                     async for message in websocket:
                         data = json.loads(message)
                         event = CacheUpdateEvent.from_dict(data)
@@ -594,8 +612,10 @@ class AeronCacheClient:
                         else:
                             on_message(event)
             except Exception as e:
-                print(f"WebSocket error: {e}. Reconnecting in 5s...")
-                await asyncio.sleep(5)
+                delay = _next_reconnect_delay_seconds(attempt)
+                attempt += 1
+                print(f"WebSocket error: {e}. Reconnecting in {delay:.1f}s...")
+                await asyncio.sleep(delay)
 
     async def subscribe_counter(self, cache_ids: str, on_message, hydrate: bool = False, keys=None):
         """
@@ -612,9 +632,11 @@ class AeronCacheClient:
 
         uri = f"{self.ws_url.rstrip('/')}{prefix}/{cache_ids}{self._ws_query(keys)}"
 
+        attempt = 0
         while True:
             try:
                 async with websockets.connect(uri) as websocket:
+                    attempt = 0  # connected: clear the backoff window
                     async for message in websocket:
                         data = json.loads(message)
                         event = CounterUpdateEvent.from_dict(data)
@@ -623,5 +645,7 @@ class AeronCacheClient:
                         else:
                             on_message(event)
             except Exception as e:
-                print(f"WebSocket error: {e}. Reconnecting in 5s...")
-                await asyncio.sleep(5)
+                delay = _next_reconnect_delay_seconds(attempt)
+                attempt += 1
+                print(f"WebSocket error: {e}. Reconnecting in {delay:.1f}s...")
+                await asyncio.sleep(delay)
