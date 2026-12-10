@@ -36,7 +36,11 @@ jobs:
       # rusteron-client builds the Aeron C client via cmake and generates bindings with bindgen, so a
       # C toolchain, cmake and libclang are required.
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake libbsd-dev uuid-dev
+        uses: ./.github/actions/retry
+        with:
+          # apt mirror hiccups (apt-get exit 100) are transient; always retry.
+          retry-on-any: "true"
+          run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake libbsd-dev uuid-dev
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1

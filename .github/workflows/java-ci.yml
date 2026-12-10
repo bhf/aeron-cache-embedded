@@ -126,5 +126,10 @@ jobs:
 
       - name: Build and test
         # -Daeron.gateway.it=true enables the Aeron gateway integration tests against the gateway
-        # started above (default host 127.0.0.1, ports 7075/7076).
-        run: ./gradlew build -Daeron.gateway.it=true
+        # started above (default host 127.0.0.1, ports 7075/7076). Wrapped in retry so a transient
+        # Maven Central 429 during dependency resolution is re-attempted; a compile or test failure
+        # doesn't match the transient patterns and still fails immediately.
+        uses: ./.github/actions/retry
+        with:
+          working-directory: libraries/java
+          run: ./gradlew build -Daeron.gateway.it=true

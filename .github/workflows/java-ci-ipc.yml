@@ -139,5 +139,10 @@ jobs:
       - name: Build and test (Aeron gateway IPC integration tests)
         # -Daeron.gateway.ipc.it=true enables AeronGatewayClientIpcIntegrationTest against the gateway
         # started above, sharing its media driver at $AERON_DIR (read from the environment). The UDP
-        # gateway IT (aeron.gateway.it) stays disabled here — that's java-ci.yml's job.
-        run: ./gradlew build -Daeron.gateway.ipc.it=true
+        # gateway IT (aeron.gateway.it) stays disabled here — that's java-ci.yml's job. Wrapped in
+        # retry so a transient Maven Central 429 during dependency resolution is re-attempted; a
+        # compile or test failure doesn't match the transient patterns and still fails immediately.
+        uses: ./.github/actions/retry
+        with:
+          working-directory: libraries/java
+          run: ./gradlew build -Daeron.gateway.ipc.it=true

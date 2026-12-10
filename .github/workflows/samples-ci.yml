@@ -46,13 +46,19 @@ jobs:
       # Samples pin a published client version; substitute the in-repo library so
       # we always build against the current source. Samples that already declare
       # includeBuild in settings.gradle.kts must not get it twice.
+      # Wrapped in retry so a transient Maven Central 429 during dependency resolution is
+      # re-attempted; a compile failure doesn't match the transient patterns and still fails
+      # immediately. The 7-way sample matrix resolving in parallel is what provoked the 429s.
       - name: Build
-        run: |
-          if grep -q includeBuild settings.gradle.kts; then
-            ./gradlew --no-daemon build
-          else
-            ./gradlew --no-daemon --include-build ../../../libraries/java build
-          fi
+        uses: ./.github/actions/retry
+        with:
+          working-directory: samples/java/${{ matrix.sample }}
+          run: |
+            if grep -q includeBuild settings.gradle.kts; then
+              ./gradlew --no-daemon build
+            else
+              ./gradlew --no-daemon --include-build ../../../libraries/java build
+            fi
 
   rust:
     runs-on: ubuntu-latest
@@ -70,7 +76,11 @@ jobs:
       # rusteron-client builds the Aeron C client via cmake and generates bindings with
       # bindgen; the media driver links libbsd/libuuid (same deps as rust-ci.yml).
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake libbsd-dev uuid-dev
+        uses: ./.github/actions/retry
+        with:
+          # apt mirror hiccups (apt-get exit 100) are transient; always retry.
+          retry-on-any: "true"
+          run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake libbsd-dev uuid-dev
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
