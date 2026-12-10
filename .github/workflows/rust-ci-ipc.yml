@@ -140,9 +140,6 @@ jobs:
             exit 1
           fi
 
-      - name: Wait for backend to be ready
-        uses: ./.github/actions/wait-for-backend
-
       - name: Run tests
         run: cargo test --verbose
 

@@ -136,9 +136,6 @@ jobs:
             exit 1
           fi
 
-      - name: Wait for backend to be ready
-        uses: ./.github/actions/wait-for-backend
-
       - name: Build and test (Aeron gateway IPC integration tests)
         # -Daeron.gateway.ipc.it=true enables AeronGatewayClientIpcIntegrationTest against the gateway
         # started above, sharing its media driver at $AERON_DIR (read from the environment). The UDP
