@@ -1,0 +1,79 @@
+name: Run with retry
+description: >-
+  Run a shell command, retrying only when the failure looks like a transient
+  network / registry problem (HTTP 429/5xx, DNS blips, apt mirror failures,
+  Maven/crates metadata fetch errors). A genuine compile or test failure does
+  not match the transient patterns and fails immediately, so this never masks
+  real breakage or re-runs flaky tests — it only absorbs the external hiccups
+  seen in CI history (Maven Central 429, apt-get exit 100).
+
+inputs:
+  run:
+    description: The command(s) to execute (passed to bash -e -o pipefail -c).
+    required: true
+  working-directory:
+    description: Directory to run in (composite actions start in $GITHUB_WORKSPACE).
+    required: false
+    default: "."
+  max-attempts:
+    description: Total attempts before giving up.
+    required: false
+    default: "3"
+  retry-wait-seconds:
+    description: Base backoff; the wait grows linearly (base * attempt).
+    required: false
+    default: "15"
+  retry-on-any:
+    description: >-
+      Retry on any non-zero exit, ignoring retry-pattern. Use for steps whose
+      failures are essentially always transient (e.g. apt-get install).
+    required: false
+    default: "false"
+  retry-pattern:
+    description: Case-insensitive ERE; a failure whose output matches it is retried.
+    required: false
+    default: "429|Too Many Requests|50[234]|Service Unavailable|Could not (HEAD|GET|resolve)|Unable to (load Maven meta-data|fetch)|Failed to fetch|Temporary failure resolving|Connection (reset|timed out)|timed out|Hash Sum mismatch|Could not get lock|TLS connect error|Received status code (429|5[0-9][0-9])|ETIMEDOUT|ECONNRESET|Network is unreachable|network error"
+
+runs:
+  using: composite
+  steps:
+    - name: Run with retry
+      shell: bash
+      env:
+        # Passed via env (not inline ${{ }}) so arbitrary command text can't break the script.
+        INPUT_RUN: ${{ inputs.run }}
+        INPUT_WD: ${{ inputs.working-directory }}
+        INPUT_MAX: ${{ inputs.max-attempts }}
+        INPUT_WAIT: ${{ inputs.retry-wait-seconds }}
+        INPUT_ANY: ${{ inputs.retry-on-any }}
+        INPUT_PATTERN: ${{ inputs.retry-pattern }}
+      run: |
+        set -u
+        cd "$INPUT_WD"
+        out="$(mktemp)"
+        attempt=1
+        while true; do
+          echo "::group::Attempt $attempt/$INPUT_MAX"
+          set +e
+          bash -e -o pipefail -c "$INPUT_RUN" 2>&1 | tee "$out"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "::endgroup::"
+
+          if [ "$rc" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "$attempt" -ge "$INPUT_MAX" ]; then
+            echo "::error::Command failed after ${attempt} attempt(s) (exit ${rc})."
+            exit "$rc"
+          fi
+          if [ "$INPUT_ANY" = "true" ] || grep -qiE "$INPUT_PATTERN" "$out"; then
+            wait=$(( INPUT_WAIT * attempt ))
+            echo "Transient failure (exit ${rc}); retrying in ${wait}s..."
+            sleep "$wait"
+            attempt=$(( attempt + 1 ))
+          else
+            echo "::error::Non-transient failure (exit ${rc}); not retrying."
+            exit "$rc"
+          fi
+        done

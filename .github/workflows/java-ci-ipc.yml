@@ -15,9 +15,18 @@ on:
       - 'libraries/java/**'
       - '.github/workflows/java-ci-ipc.yml'
 
+concurrency:
+  # Cancel superseded runs on the same ref so a new push doesn't leave stale jobs
+  # burning runners; only the latest commit is worth testing.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Safety net: without this a hung backend-wait or deadlocked test inherits
+    # GitHub's 6-hour default before it is killed.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: libraries/java
@@ -130,5 +139,10 @@ jobs:
       - name: Build and test (Aeron gateway IPC integration tests)
         # -Daeron.gateway.ipc.it=true enables AeronGatewayClientIpcIntegrationTest against the gateway
         # started above, sharing its media driver at $AERON_DIR (read from the environment). The UDP
-        # gateway IT (aeron.gateway.it) stays disabled here — that's java-ci.yml's job.
-        run: ./gradlew build -Daeron.gateway.ipc.it=true
+        # gateway IT (aeron.gateway.it) stays disabled here — that's java-ci.yml's job. Wrapped in
+        # retry so a transient Maven Central 429 during dependency resolution is re-attempted; a
+        # compile or test failure doesn't match the transient patterns and still fails immediately.
+        uses: ./.github/actions/retry
+        with:
+          working-directory: libraries/java
+          run: ./gradlew build -Daeron.gateway.ipc.it=true

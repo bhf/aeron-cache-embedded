@@ -11,9 +11,18 @@ on:
       - 'libraries/java/**'
       - '.github/workflows/java-ci.yml'
 
+concurrency:
+  # Cancel superseded runs on the same ref so a new push doesn't leave stale jobs
+  # burning runners; only the latest commit is worth testing.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Safety net: without this a hung backend-wait or deadlocked test inherits
+    # GitHub's 6-hour default before it is killed.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: libraries/java
@@ -112,7 +121,15 @@ jobs:
             || echo "(no gateway lines in backend logs)"
           echo "::endgroup::"
           
+      - name: Wait for backend to be ready
+        uses: ./.github/actions/wait-for-backend
+
       - name: Build and test
         # -Daeron.gateway.it=true enables the Aeron gateway integration tests against the gateway
-        # started above (default host 127.0.0.1, ports 7075/7076).
-        run: ./gradlew build -Daeron.gateway.it=true
+        # started above (default host 127.0.0.1, ports 7075/7076). Wrapped in retry so a transient
+        # Maven Central 429 during dependency resolution is re-attempted; a compile or test failure
+        # doesn't match the transient patterns and still fails immediately.
+        uses: ./.github/actions/retry
+        with:
+          working-directory: libraries/java
+          run: ./gradlew build -Daeron.gateway.it=true

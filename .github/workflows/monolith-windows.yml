@@ -25,6 +25,12 @@ on:
 env:
   FORMULA_URL: https://raw.githubusercontent.com/bhf/homebrew-aeroncache/main/Formula/aeron-cache.rb
 
+concurrency:
+  # Cancel superseded runs on the same ref so a new push doesn't leave stale jobs
+  # burning runners; only the latest commit is worth testing.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: windows-latest
@@ -147,6 +153,9 @@ jobs:
           grep -iE "gateway" "$HOME/.aeron-cache/aeron-cache.log" aeron-cache-log.txt \
             || echo "(no gateway lines in backend logs)"
           echo "::endgroup::"
+
+      - name: Wait for backend to be ready
+        uses: ./.github/actions/wait-for-backend
 
       # gradlew.bat: the checkout may give the POSIX gradlew CRLF line endings. The -D arg is quoted so
       # PowerShell doesn't split it at the dots.

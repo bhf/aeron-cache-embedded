@@ -19,6 +19,12 @@ on:
     - cron: '0 4 * * 1'
   workflow_dispatch:
 
+concurrency:
+  # Cancel superseded runs on the same ref so a new push doesn't leave stale jobs
+  # burning runners; only the latest commit is worth testing.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: macos-latest
@@ -108,6 +114,9 @@ jobs:
           grep -iE "gateway" "$HOME/.aeron-cache/aeron-cache.log" aeron-cache-log.txt \
             || echo "(no gateway lines in backend logs)"
           echo "::endgroup::"
+
+      - name: Wait for backend to be ready
+        uses: ./.github/actions/wait-for-backend
 
       - name: Run backend integration tests
         run: >

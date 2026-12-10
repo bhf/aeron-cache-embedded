@@ -57,7 +57,11 @@ jobs:
       # toolchain, cmake and libclang are required. rusteron-media-driver (used by the gateway transport)
       # additionally builds the Aeron media driver, which links libbsd and libuuid.
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake libbsd-dev uuid-dev
+        uses: ./.github/actions/retry
+        with:
+          # apt mirror hiccups (apt-get exit 100) are transient; always retry.
+          retry-on-any: "true"
+          run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake libbsd-dev uuid-dev
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1

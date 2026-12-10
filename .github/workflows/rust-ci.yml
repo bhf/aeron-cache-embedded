@@ -11,9 +11,18 @@ on:
       - 'libraries/rust/**'
       - '.github/workflows/rust-ci.yml'
 
+concurrency:
+  # Cancel superseded runs on the same ref so a new push doesn't leave stale jobs
+  # burning runners; only the latest commit is worth testing.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Safety net: without this a hung backend-wait or deadlocked test inherits
+    # GitHub's 6-hour default before it is killed.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: libraries/rust
@@ -25,7 +34,11 @@ jobs:
       # gateway integration tests) additionally builds the Aeron media driver, which links libbsd
       # and libuuid.
       - name: Install native build dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake libbsd-dev uuid-dev
+        uses: ./.github/actions/retry
+        with:
+          # apt mirror hiccups (apt-get exit 100) are transient; always retry.
+          retry-on-any: "true"
+          run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake libbsd-dev uuid-dev
 
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -103,6 +116,9 @@ jobs:
             echo "Error: $ENV_FILE not found after timeout"
             exit 1
           fi
+
+      - name: Wait for backend to be ready
+        uses: ./.github/actions/wait-for-backend
 
       - name: Run tests
         run: cargo test --verbose
