@@ -1,0 +1,69 @@
+name: Wait for Aeron Cache backend
+description: >-
+  Poll the running Aeron Cache backend's HTTP API until it actually serves a
+  request, so test steps don't race the backend's startup. The preceding
+  "Start Aeron Cache Backend" step only waits for the env file to appear (which
+  the backend writes while it is still initialising) and then sleeps a fixed few
+  seconds; under CI load (slow RAFT writes) that fixed sleep can lose the race
+  and the first requests get connection-refused / time out. This probes the real
+  canary endpoint the integration suites rely on and fails loudly if the backend
+  never comes up.
+
+inputs:
+  base-url:
+    description: >-
+      Base URL of the backend HTTP API. Leave empty to use the
+      AERON_CACHE_BASE_URL environment variable, which the Start step exports to
+      $GITHUB_ENV.
+    required: false
+    default: ""
+  path:
+    description: Readiness endpoint to probe (the integration tests' canary).
+    required: false
+    default: /api/v1/caches
+  attempts:
+    description: Number of 1-second poll attempts before giving up.
+    required: false
+    default: "60"
+
+runs:
+  using: composite
+  steps:
+    - name: Probe backend readiness
+      shell: bash
+      run: |
+        set -u
+        BASE="${{ inputs.base-url }}"
+        # Fall back to the env var the Start step exports via $GITHUB_ENV.
+        BASE="${BASE:-${AERON_CACHE_BASE_URL:-}}"
+        if [ -z "$BASE" ]; then
+          echo "::error::wait-for-backend: base URL is empty (AERON_CACHE_BASE_URL not set by the Start step)"
+          exit 1
+        fi
+        URL="${BASE%/}${{ inputs.path }}"
+        ATTEMPTS="${{ inputs.attempts }}"
+        echo "Probing $URL for readiness (up to ${ATTEMPTS}s)..."
+
+        code=000
+        for i in $(seq 1 "$ATTEMPTS"); do
+          # curl prints the status code (000 when it cannot connect); on any curl
+          # error fall back to 000 rather than appending a second value.
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$URL") || code=000
+          if [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then
+            echo "Backend ready: HTTP $code from $URL after ${i}s."
+            exit 0
+          fi
+          echo "Attempt $i/$ATTEMPTS: $URL -> HTTP $code; retrying..."
+          sleep 1
+        done
+
+        echo "::error::Backend not ready after ${ATTEMPTS}s (last response: HTTP $code from $URL)"
+        echo "::group::Aeron backend logs (best effort)"
+        {
+          [ -f "$HOME/.aeron-cache/aeron-cache.log" ] && { echo "----- aeron-cache.log -----"; tail -n 100 "$HOME/.aeron-cache/aeron-cache.log"; }
+          find "$GITHUB_WORKSPACE" -maxdepth 4 -name aeron-cache-log.txt 2>/dev/null | while read -r log; do
+            echo "----- $log -----"; tail -n 100 "$log"
+          done
+        } 2>/dev/null || true
+        echo "::endgroup::"
+        exit 1

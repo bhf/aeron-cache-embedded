@@ -15,9 +15,18 @@ on:
       - 'libraries/rust/**'
       - '.github/workflows/rust-ci-ipc.yml'
 
+concurrency:
+  # Cancel superseded runs on the same ref so a new push doesn't leave stale jobs
+  # burning runners; only the latest commit is worth testing.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Safety net: without this a hung backend-wait or deadlocked test inherits
+    # GitHub's 6-hour default before it is killed.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: libraries/rust
@@ -130,6 +139,9 @@ jobs:
             echo "Error: $AERON_DIR/cnc.dat not found after timeout"
             exit 1
           fi
+
+      - name: Wait for backend to be ready
+        uses: ./.github/actions/wait-for-backend
 
       - name: Run tests
         run: cargo test --verbose
