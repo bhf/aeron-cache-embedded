@@ -9,6 +9,22 @@ describe('AeronCacheClient', () => {
         global.fetch = jest.fn();
     });
 
+    it('normalises a trailing slash on the base URL', async () => {
+        const slashClient = new AeronCacheClient('http://localhost:7070/', 'ws://localhost:7071');
+        (global.fetch as jest.Mock).mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({ cacheId: 'test-cache', status: 'CREATED' })
+        });
+
+        await slashClient.createCache('test-cache');
+
+        // Must not become "http://localhost:7070//api/v1/...".
+        expect(global.fetch).toHaveBeenCalledWith('http://localhost:7070/api/v1/cache/test-cache', {
+            method: 'PUT'
+        });
+    });
+
     it('should create cache', async () => {
         const mockResponse = { cacheId: 'test-cache', status: 'CREATED' };
         (global.fetch as jest.Mock).mockResolvedValue({

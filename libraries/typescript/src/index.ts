@@ -50,7 +50,9 @@ export class AeronCacheClient {
     private wsUrl: string;
 
     constructor(baseUrl: string, wsUrl: string) {
-        this.baseUrl = baseUrl;
+        // Trim a trailing slash off the HTTP base URL so a caller-supplied "http://host:8080/"
+        // does not produce "//api/v1/..." paths (the WS URL is already trimmed at its use sites).
+        this.baseUrl = baseUrl.replace(/\/+$/, '');
         this.wsUrl = wsUrl;
     }
 

@@ -230,6 +230,22 @@ def test_get_stats(client):
     assert stats.totalItemsCount == 5
     assert stats.errorCount == 1
 
+@responses.activate
+def test_trailing_slash_base_url_is_normalised():
+    # A base URL supplied with a trailing slash must not yield "//api/v1/...".
+    client = AeronCacheClient("http://localhost:7070/", "ws://localhost:7071")
+    responses.add(
+        responses.PUT,
+        "http://localhost:7070/api/v1/cache/test-cache",
+        json={"cacheId": "test-cache", "operationStatus": "SUCCESS"},
+        status=200
+    )
+
+    response = client.create_cache("test-cache")
+    assert response.cacheId == "test-cache"
+    assert responses.calls[0].request.url == "http://localhost:7070/api/v1/cache/test-cache"
+
+
 def test_ws_query_builder():
     assert AeronCacheClient._ws_query() == ""
     assert AeronCacheClient._ws_query(keys="a,b") == "?keys=a%2Cb"

@@ -328,7 +328,9 @@ pub struct AeronCacheClient {
 impl AeronCacheClient {
     pub fn new(base_url: String, ws_url: String) -> Self {
         AeronCacheClient {
-            base_url,
+            // Trim a trailing slash off the HTTP base URL so a caller-supplied "http://host:8080/"
+            // does not produce "//api/v1/..." paths (the WS URL is already trimmed at its use sites).
+            base_url: base_url.trim_end_matches('/').to_string(),
             ws_url,
             async_client: ReqwestClient::new(),
             sync_client_cell: std::sync::OnceLock::new(),
