@@ -46,6 +46,22 @@ public class AeronCacheClientTest {
     }
 
     @Test
+    public void testTrailingSlashBaseUrlIsNormalised() throws Exception {
+        AeronCacheClient slashClient =
+                new AeronCacheClient(wireMockServer.baseUrl() + "/", "ws://localhost:7071");
+        stubFor(put(urlEqualTo("/api/v1/cache/test-cache"))
+                .willReturn(aResponse()
+                        .withHeader("Content-Type", "application/json")
+                        .withBody("{\"cacheId\":\"test-cache\",\"status\":\"CREATED\"}")));
+
+        CreateResponse response = slashClient.createCache("test-cache");
+
+        // A request to "//api/v1/cache/test-cache" would not match this stub.
+        assertNotNull(response);
+        verify(putRequestedFor(urlEqualTo("/api/v1/cache/test-cache")));
+    }
+
+    @Test
     public void testCreateCache() throws Exception {
         stubFor(put(urlEqualTo("/api/v1/cache/test-cache"))
                 .willReturn(aResponse()

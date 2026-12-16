@@ -47,7 +47,9 @@ from .models import (
 
 class AeronCacheClient:
     def __init__(self, base_url, ws_url):
-        self.base_url = base_url
+        # Trim a trailing slash off the HTTP base URL so a caller-supplied "http://host:8080/"
+        # does not produce "//api/v1/..." paths (the WS URL is already trimmed at its use sites).
+        self.base_url = base_url.rstrip("/")
         self.ws_url = ws_url
 
     # --- Sync Operations ---

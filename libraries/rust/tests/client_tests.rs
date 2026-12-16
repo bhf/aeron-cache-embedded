@@ -242,3 +242,20 @@ fn test_put_timed_item() {
 
     assert_eq!(response.operation_status, "SUCCESS");
 }
+
+#[test]
+fn test_trailing_slash_base_url_is_normalised() {
+    let mut server = Server::new();
+    let mock = server.mock("PUT", "/api/v1/cache/test-cache")
+        .with_status(201)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"cacheId": "test-cache", "operationStatus": "SUCCESS"}"#)
+        .create();
+
+    // A base URL supplied with a trailing slash must not yield "//api/v1/...".
+    let client = AeronCacheClient::new(format!("{}/", server.url()), "ws://localhost:7071".to_string());
+    let result = client.create_cache("test-cache").unwrap();
+    assert_eq!(result.cache_id, "test-cache");
+
+    mock.assert();
+}

@@ -20,7 +20,9 @@ public class AeronCacheClient implements CacheTransport {
     private final ObjectMapper objectMapper;
 
     public AeronCacheClient(String baseUrl, String wsUrl) {
-        this.baseUrl = baseUrl;
+        // Normalise a trailing slash off the HTTP base URL so a caller-supplied "http://host:8080/"
+        // does not produce "//api/v1/..." paths (the WS URL is already trimmed at its use sites).
+        this.baseUrl = baseUrl == null ? null : baseUrl.replaceAll("/+$", "");
         this.wsUrl = wsUrl;
         this.httpClient = HttpClient.newHttpClient();
         this.objectMapper = new ObjectMapper()
