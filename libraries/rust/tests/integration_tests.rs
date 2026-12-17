@@ -503,23 +503,31 @@ fn test_integration_websocket_key_filter() {
     let cache_id = generate_id("it-ws-keys");
 
     client.create_cache(&cache_id).expect("Failed to create cache");
-    let cache = client.get_cache(&cache_id);
 
-    // Subscribe filtered to only "key1" (no hydration, full mode).
-    let mut ws = cache
-        .subscribe_filtered(false, Some("key1"), None)
+    // Subscribe filtered to only "key1" (no hydration, full mode). Use the raw client socket with a
+    // bounded read timeout rather than the EmbeddedAeronCache wrapper: the negative assertion below
+    // must give up after a fixed window, but the wrapper reads a timeout-less blocking socket and
+    // reconnects forever on error, so once key1 is delivered its next read_message would block
+    // indefinitely waiting for a key2 frame that (correctly) never comes.
+    let mut ws = client
+        .subscribe_filtered(&cache_id, false, Some("key1"), None)
         .expect("Failed to subscribe with key filter");
+    if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
+        let _ = s.set_read_timeout(Some(Duration::from_millis(1000)));
+    }
     thread::sleep(Duration::from_secs(1));
 
-    cache.insert("key1", "v1").unwrap();
-    cache.insert("key2", "v2").unwrap();
+    client.put_item(&cache_id, "key1", "v1").unwrap();
+    client.put_item(&cache_id, "key2", "v2").unwrap();
 
-    // Poll: expect an ADD_ITEM frame for key1 and NO frame for key2 within the window.
+    // Poll a bounded window: expect an ADD_ITEM frame for key1 and NO frame for key2. Keep polling to
+    // the deadline even after key1 arrives, so a late key2 frame would still be caught.
     let mut found_key1 = false;
     let mut found_key2 = false;
-    for _ in 0..5 {
-        if let Ok(msg) = ws.read_message() {
-            if let tungstenite::Message::Text(text) = msg {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match ws.read_message() {
+            Ok(tungstenite::Message::Text(text)) => {
                 if text.contains("key1") && text.contains("ADD_ITEM") {
                     found_key1 = true;
                 }
@@ -527,14 +535,15 @@ fn test_integration_websocket_key_filter() {
                     found_key2 = true;
                 }
             }
+            Ok(_) => {}
+            Err(_) => {} // read timeout / non-fatal; keep polling until the deadline
         }
-        thread::sleep(Duration::from_millis(500));
     }
 
     assert!(found_key1, "Should have received ADD_ITEM for key1 through filtered websocket");
     assert!(!found_key2, "Should NOT have received any frame for key2 (filtered out)");
 
-    cache.clear().unwrap();
+    client.delete_cache(&cache_id).ok();
 }
 
 #[test]
