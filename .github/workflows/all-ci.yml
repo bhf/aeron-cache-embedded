@@ -1,0 +1,50 @@
+name: All Library CI
+
+# Manually runs every per-language library CI suite in one go. Use this when something outside the
+# client libraries changes what they must pass against — most commonly a new Aeron Cache backend
+# release (the library suites install and integration-test against the published backend), but also
+# a shared CI action or toolchain bump.
+#
+# Each suite is invoked as a reusable workflow (workflow_call), so they run in parallel under this
+# single run and each reports its own status. The individual workflows remain independently
+# triggerable from the Actions tab (workflow_dispatch) and still run automatically on their own path
+# filters for push / pull_request.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  # One in-flight "run all" per ref is enough; a newer manual run supersedes an older one. This group
+  # is independent of the per-suite groups (which carry their own literal prefixes), so launching the
+  # orchestrator never cancels suites already running from a push or a direct dispatch.
+  group: all-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  java:
+    name: Java CI
+    uses: ./.github/workflows/java-ci.yml
+
+  java-ipc:
+    name: Java CI (IPC)
+    uses: ./.github/workflows/java-ci-ipc.yml
+
+  python:
+    name: Python CI
+    uses: ./.github/workflows/python-ci.yml
+
+  rust:
+    name: Rust CI
+    uses: ./.github/workflows/rust-ci.yml
+
+  rust-ipc:
+    name: Rust CI (IPC)
+    uses: ./.github/workflows/rust-ci-ipc.yml
+
+  typescript:
+    name: TypeScript CI
+    uses: ./.github/workflows/typescript-ci.yml
+
+  samples:
+    name: Samples CI
+    uses: ./.github/workflows/samples-ci.yml

@@ -10,11 +10,18 @@ on:
     paths:
       - 'libraries/rust/**'
       - '.github/workflows/rust-ci.yml'
+  # Manually triggerable from the Actions tab, and callable by the "All Library CI" orchestrator
+  # (all-ci.yml) so a backend release can re-run every library suite in one go.
+  workflow_dispatch:
+  workflow_call:
 
 concurrency:
   # Cancel superseded runs on the same ref so a new push doesn't leave stale jobs
   # burning runners; only the latest commit is worth testing.
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # The literal "rust-ci" prefix keeps this group distinct from the other library workflows when
+  # they are all called together by all-ci.yml: a called workflow's ${{ github.workflow }} is the
+  # caller's name, so without the prefix the shared group would cancel sibling suites.
+  group: rust-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
