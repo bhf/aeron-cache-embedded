@@ -5,6 +5,7 @@ import com.bhf.aeroncache.models.GetItemResponse;
 import com.bhf.aeroncache.models.PutItemResponse;
 import com.bhf.aeroncache.models.ClearCacheResponse;
 import com.bhf.aeroncache.models.GetCacheResponse;
+import com.bhf.aeroncache.models.GetCacheHashResponse;
 import com.bhf.aeroncache.models.BulkCacheOpsRequest;
 import com.bhf.aeroncache.models.BulkCacheOpsResponse;
 import com.bhf.aeroncache.models.PatchItemResponse;
@@ -160,6 +161,36 @@ public class AeronCacheClientTest {
         assertNotNull(response.getItems());
         assertEquals(1, response.getItems().size());
         assertEquals("k1", response.getItems().get(0).getKey());
+    }
+
+    @Test
+    public void testGetCacheHash() throws Exception {
+        stubFor(get(urlEqualTo("/api/v1/cache/hash/test-cache-hash"))
+                .willReturn(aResponse()
+                        .withHeader("Content-Type", "application/json")
+                        .withBody("{\"cacheId\":\"test-cache-hash\",\"operationStatus\":\"SUCCESS\",\"hash\":3735928559}")));
+
+        GetCacheHashResponse response = client.getCacheHash("test-cache-hash");
+        assertNotNull(response);
+        assertEquals("test-cache-hash", response.getCacheId());
+        assertEquals("SUCCESS", response.getOperationStatus());
+        assertEquals(3735928559L, response.getHash());
+        verify(getRequestedFor(urlEqualTo("/api/v1/cache/hash/test-cache-hash")));
+    }
+
+    @Test
+    public void testGetCounterCacheHash() throws Exception {
+        stubFor(get(urlEqualTo("/api/v1/counters/hash/test-counter-hash"))
+                .willReturn(aResponse()
+                        .withHeader("Content-Type", "application/json")
+                        .withBody("{\"cacheId\":\"test-counter-hash\",\"operationStatus\":\"UNKNOWN_CACHE\",\"hash\":0}")));
+
+        GetCacheHashResponse response = client.getCounterCacheHash("test-counter-hash");
+        assertNotNull(response);
+        assertEquals("test-counter-hash", response.getCacheId());
+        assertEquals("UNKNOWN_CACHE", response.getOperationStatus());
+        assertEquals(0L, response.getHash());
+        verify(getRequestedFor(urlEqualTo("/api/v1/counters/hash/test-counter-hash")));
     }
 
     @Test

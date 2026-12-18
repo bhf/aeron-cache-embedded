@@ -238,10 +238,18 @@ public class AeronCacheClient implements CacheTransport {
         return getTimersAsync().get();
     }
 
+    public GetCacheHashResponse getCacheHash(String cacheId) throws Exception {
+        return getCacheHashAsync(cacheId).get();
+    }
+
     // --- Additional Counter Operations (Sync) ---
 
     public GetCountersResponse getCounterItems(String cacheId) throws Exception {
         return getCounterItemsAsync(cacheId).get();
+    }
+
+    public GetCacheHashResponse getCounterCacheHash(String cacheId) throws Exception {
+        return getCounterCacheHashAsync(cacheId).get();
     }
 
     public ClearCacheResponse clearCounterCache(String cacheId) throws Exception {
@@ -528,6 +536,14 @@ public class AeronCacheClient implements CacheTransport {
 
     public CompletableFuture<GetCountersResponse> getCounterItemsAsync(String cacheId) {
         return sendAsync(URI.create(baseUrl + "/api/v1/counters/" + cacheId), "GET", null, GetCountersResponse.class);
+    }
+
+    public CompletableFuture<GetCacheHashResponse> getCacheHashAsync(String cacheId) {
+        return sendAsync(URI.create(baseUrl + "/api/v1/cache/hash/" + cacheId), "GET", null, GetCacheHashResponse.class);
+    }
+
+    public CompletableFuture<GetCacheHashResponse> getCounterCacheHashAsync(String cacheId) {
+        return sendAsync(URI.create(baseUrl + "/api/v1/counters/hash/" + cacheId), "GET", null, GetCacheHashResponse.class);
     }
 
     public CompletableFuture<ClearCacheResponse> clearCounterCacheAsync(String cacheId) {
