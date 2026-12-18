@@ -91,6 +91,44 @@ fn test_get_cache_items() {
 }
 
 #[test]
+fn test_get_cache_hash() {
+    let mut server = mockito::Server::new();
+    let url = server.url();
+
+    let _m = server.mock("GET", "/api/v1/cache/hash/test-cache-hash")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"cacheId":"test-cache-hash","operationStatus":"SUCCESS","hash":3735928559}"#)
+        .create();
+
+    let client = AeronCacheClient::new(url, "ws://localhost".into());
+    let response = client.get_cache_hash("test-cache-hash").unwrap();
+
+    assert_eq!(response.cache_id, "test-cache-hash");
+    assert_eq!(response.operation_status, "SUCCESS");
+    assert_eq!(response.hash, 3735928559);
+}
+
+#[test]
+fn test_get_counter_cache_hash() {
+    let mut server = mockito::Server::new();
+    let url = server.url();
+
+    let _m = server.mock("GET", "/api/v1/counters/hash/test-counter-hash")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"cacheId":"test-counter-hash","operationStatus":"UNKNOWN_CACHE","hash":0}"#)
+        .create();
+
+    let client = AeronCacheClient::new(url, "ws://localhost".into());
+    let response = client.get_counter_cache_hash("test-counter-hash").unwrap();
+
+    assert_eq!(response.cache_id, "test-counter-hash");
+    assert_eq!(response.operation_status, "UNKNOWN_CACHE");
+    assert_eq!(response.hash, 0);
+}
+
+#[test]
 fn test_clear_cache() {
     let mut server = mockito::Server::new();
     let url = server.url();

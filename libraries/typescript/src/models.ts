@@ -37,6 +37,12 @@ export interface DeleteItemResponse {
     operationStatus: string;
 }
 
+export interface GetCacheHashResponse {
+    cacheId: string;
+    operationStatus: string;
+    hash: number;
+}
+
 export interface DeleteCacheResponse {
     cacheId: string;
     operationStatus: string;

@@ -19,7 +19,8 @@ import {
     CacheDetails,
     CacheStatsResponse,
     GetCountersResponse,
-    GetTimersResponse
+    GetTimersResponse,
+    GetCacheHashResponse
 } from './models';
 
 export { EmbeddedAeronCache };
@@ -107,6 +108,11 @@ export class AeronCacheClient {
         }
         
         return response.json();
+    }
+
+    async getCacheHash(cacheId: string): Promise<GetCacheHashResponse> {
+        const response = await fetch(`${this.baseUrl}/api/v1/cache/hash/${cacheId}`);
+        return this.handleResponse(response);
     }
 
     async clearCache(cacheId: string): Promise<ClearCacheResponse> {
@@ -268,6 +274,11 @@ export class AeronCacheClient {
         const response = await fetch(`${this.baseUrl}/api/v1/counters/${cacheId}/${key}/cancel-removal`, {
             method: 'POST'
         });
+        return this.handleResponse(response);
+    }
+
+    async getCounterCacheHash(cacheId: string): Promise<GetCacheHashResponse> {
+        const response = await fetch(`${this.baseUrl}/api/v1/counters/hash/${cacheId}`);
         return this.handleResponse(response);
     }
 

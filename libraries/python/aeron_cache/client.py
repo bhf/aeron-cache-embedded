@@ -42,7 +42,8 @@ from .models import (
     CacheDetails,
     CacheStatsResponse,
     GetCountersResponse,
-    GetTimersResponse
+    GetTimersResponse,
+    GetCacheHashResponse
 )
 
 class AeronCacheClient:
@@ -246,6 +247,13 @@ class AeronCacheClient:
              response.raise_for_status()
         return GetTimersResponse.from_dict(response.json())
 
+    def get_cache_hash(self, cache_id) -> GetCacheHashResponse:
+        url = f"{self.base_url}/api/v1/cache/hash/{cache_id}"
+        response = requests.get(url)
+        if response.status_code >= 400 and response.status_code not in [400, 401, 404]:
+             response.raise_for_status()
+        return GetCacheHashResponse.from_dict(response.json())
+
     # --- Additional Counter Operations (Sync) ---
 
     def get_counter_items(self, cache_id) -> GetCountersResponse:
@@ -269,6 +277,13 @@ class AeronCacheClient:
              response.raise_for_status()
         data = response.json()
         return CancelItemRemovalResponse(cacheId=data.get('cacheId'), key=data.get('key'), operationStatus=data.get('operationStatus'))
+
+    def get_counter_cache_hash(self, cache_id) -> GetCacheHashResponse:
+        url = f"{self.base_url}/api/v1/counters/hash/{cache_id}"
+        response = requests.get(url)
+        if response.status_code >= 400 and response.status_code not in [400, 401, 404]:
+             response.raise_for_status()
+        return GetCacheHashResponse.from_dict(response.json())
 
     def get_counter_caches(self) -> list[CacheDetails]:
         url = f"{self.base_url}/api/v1/counters-caches"
@@ -521,6 +536,14 @@ class AeronCacheClient:
                     response.raise_for_status()
                 return GetTimersResponse.from_dict(await response.json())
 
+    async def get_cache_hash_async(self, cache_id) -> GetCacheHashResponse:
+        url = f"{self.base_url}/api/v1/cache/hash/{cache_id}"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as response:
+                if response.status >= 400 and response.status not in [400, 401, 404]:
+                    response.raise_for_status()
+                return GetCacheHashResponse.from_dict(await response.json())
+
     # --- Additional Counter Operations (Async) ---
 
     async def get_counter_items_async(self, cache_id) -> GetCountersResponse:
@@ -547,6 +570,14 @@ class AeronCacheClient:
                     response.raise_for_status()
                 data = await response.json()
                 return CancelItemRemovalResponse(cacheId=data.get('cacheId'), key=data.get('key'), operationStatus=data.get('operationStatus'))
+
+    async def get_counter_cache_hash_async(self, cache_id) -> GetCacheHashResponse:
+        url = f"{self.base_url}/api/v1/counters/hash/{cache_id}"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as response:
+                if response.status >= 400 and response.status not in [400, 401, 404]:
+                    response.raise_for_status()
+                return GetCacheHashResponse.from_dict(await response.json())
 
     async def get_counter_caches_async(self) -> list[CacheDetails]:
         url = f"{self.base_url}/api/v1/counters-caches"

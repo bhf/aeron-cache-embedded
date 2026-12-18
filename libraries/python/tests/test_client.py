@@ -145,6 +145,34 @@ def test_get_cache(client):
     assert response.items[0].value == "my-value"
 
 @responses.activate
+def test_get_cache_hash(client):
+    responses.add(
+        responses.GET,
+        "http://localhost:7070/api/v1/cache/hash/test-cache",
+        json={"cacheId": "test-cache", "operationStatus": "SUCCESS", "hash": 3735928559},
+        status=200
+    )
+
+    response = client.get_cache_hash("test-cache")
+    assert response.cacheId == "test-cache"
+    assert response.operationStatus == "SUCCESS"
+    assert response.hash == 3735928559
+
+@responses.activate
+def test_get_counter_cache_hash(client):
+    responses.add(
+        responses.GET,
+        "http://localhost:7070/api/v1/counters/hash/test-counter",
+        json={"cacheId": "test-counter", "operationStatus": "UNKNOWN_CACHE", "hash": 0},
+        status=200
+    )
+
+    response = client.get_counter_cache_hash("test-counter")
+    assert response.cacheId == "test-counter"
+    assert response.operationStatus == "UNKNOWN_CACHE"
+    assert response.hash == 0
+
+@responses.activate
 def test_clear_cache(client):
     responses.add(
         responses.PATCH,

@@ -32,6 +32,20 @@ class GetItemResponse:
     operationStatus: str
 
 @dataclass
+class GetCacheHashResponse:
+    cacheId: str
+    operationStatus: str
+    hash: int
+
+    @classmethod
+    def from_dict(cls, data: dict):
+        return cls(
+            cacheId=data.get('cacheId'),
+            operationStatus=data.get('operationStatus'),
+            hash=data.get('hash', 0),
+        )
+
+@dataclass
 class DeleteItemResponse:
     cacheId: str
     key: str

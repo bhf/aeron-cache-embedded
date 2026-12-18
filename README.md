@@ -244,6 +244,7 @@ Methods on the primary HTTP + WebSocket client (`AeronCacheClient`). The bidirec
 | Patch item (JSON merge) | `patchItem` | `patchItem` | `patch_item` | `patch_item` |
 | Cancel pending TTL removal | `cancelItemRemoval` | `cancelItemRemoval` | `cancel_item_removal` | `cancel_item_removal` |
 | Get all items | `getCacheItems` | `getCacheItems` | `get_cache_items` | `get_cache_items` |
+| Get content hash | `getCacheHash` | `getCacheHash` | `get_cache_hash` | `get_cache_hash` |
 | Clear cache | `clearCache` | `clearCache` | `clear_cache` | `clear_cache` |
 | Delete cache | `deleteCache` | `deleteCache` | `delete_cache` | `delete_cache` |
 | **Counters** | | | | |
@@ -255,6 +256,7 @@ Methods on the primary HTTP + WebSocket client (`AeronCacheClient`). The bidirec
 | Set counter | `setCounter` | `setCounter` | `set_counter` | `set_counter` |
 | Delete counter | `deleteCounter` | `deleteCounter` | `delete_counter` | `delete_counter` |
 | Get all counters | `getCounterItems` | `getCounterItems` | `get_counter_items` | `get_counter_items` |
+| Get counter content hash | `getCounterCacheHash` | `getCounterCacheHash` | `get_counter_cache_hash` | `get_counter_cache_hash` |
 | Cancel counter TTL removal | `cancelCounterItemRemoval` | `cancelCounterItemRemoval` | `cancel_counter_item_removal` | `cancel_counter_item_removal` |
 | Clear / delete counter cache | `clearCounterCache` / `deleteCounterCache` | `clearCounterCache` / `deleteCounterCache` | `clear_counter_cache` / `delete_counter_cache` | `clear_counter_cache` / `delete_counter_cache` |
 | **Bulk** | | | | |

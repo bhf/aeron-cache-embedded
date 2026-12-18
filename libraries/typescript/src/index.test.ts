@@ -159,6 +159,32 @@ describe('AeronCacheClient', () => {
         expect(response.items[0].key).toBe('k1');
     });
 
+    test('getCacheHash makes correct request', async () => {
+        global.fetch = jest.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({ cacheId: 'test-cache-hash', operationStatus: 'SUCCESS', hash: 3735928559 })
+        });
+
+        const response = await client.getCacheHash('test-cache-hash');
+        expect(global.fetch).toHaveBeenCalledWith('http://localhost:7070/api/v1/cache/hash/test-cache-hash');
+        expect(response.cacheId).toBe('test-cache-hash');
+        expect(response.operationStatus).toBe('SUCCESS');
+        expect(response.hash).toBe(3735928559);
+    });
+
+    test('getCounterCacheHash makes correct request', async () => {
+        global.fetch = jest.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({ cacheId: 'test-counter-hash', operationStatus: 'UNKNOWN_CACHE', hash: 0 })
+        });
+
+        const response = await client.getCounterCacheHash('test-counter-hash');
+        expect(global.fetch).toHaveBeenCalledWith('http://localhost:7070/api/v1/counters/hash/test-counter-hash');
+        expect(response.cacheId).toBe('test-counter-hash');
+        expect(response.operationStatus).toBe('UNKNOWN_CACHE');
+        expect(response.hash).toBe(0);
+    });
+
     test('clearCache makes correct request', async () => {
         global.fetch = jest.fn().mockResolvedValue({
             ok: true,

@@ -58,6 +58,14 @@ pub struct ClearCacheResponse {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct GetCacheHashResponse {
+    pub cache_id: String,
+    pub operation_status: String,
+    pub hash: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CreateResponse {
     #[serde(rename = "cacheId")]
     pub cache_id: String,
@@ -544,6 +552,30 @@ impl AeronCacheClient {
         Ok(resp_body)
     }
 
+    pub fn get_cache_hash(&self, cache_id: &str) -> Result<GetCacheHashResponse, Box<dyn Error>> {
+        let url = format!("{}/api/v1/cache/hash/{}", self.base_url, cache_id);
+        let response = self.get_sync_client().get(&url).send()?;
+
+        if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND && response.status() != reqwest::StatusCode::BAD_REQUEST {
+            return Err(format!("Http Error: {}", response.status()).into());
+        }
+
+        let resp_body = response.json::<GetCacheHashResponse>()?;
+        Ok(resp_body)
+    }
+
+    pub async fn get_cache_hash_async(&self, cache_id: &str) -> Result<GetCacheHashResponse, Box<dyn Error>> {
+        let url = format!("{}/api/v1/cache/hash/{}", self.base_url, cache_id);
+        let response = self.async_client.get(&url).send().await?;
+
+        if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND && response.status() != reqwest::StatusCode::BAD_REQUEST {
+            return Err(format!("Http Error: {}", response.status()).into());
+        }
+
+        let resp_body = response.json::<GetCacheHashResponse>().await?;
+        Ok(resp_body)
+    }
+
     pub async fn clear_cache_async(&self, cache_id: &str) -> Result<ClearCacheResponse, Box<dyn Error>> {
         let url = format!("{}/api/v1/cache/{}", self.base_url, cache_id);
         let response = self.async_client.patch(&url).send().await?;
@@ -857,6 +889,15 @@ impl AeronCacheClient {
         Ok(resp.json::<CancelItemRemovalResponse>()?)
     }
 
+    pub fn get_counter_cache_hash(&self, cache_id: &str) -> Result<GetCacheHashResponse, Box<dyn Error>> {
+        let url = format!("{}/api/v1/counters/hash/{}", self.base_url, cache_id);
+        let resp = self.get_sync_client().get(&url).send()?;
+        if !resp.status().is_success() && resp.status() != 400 && resp.status() != 401 && resp.status() != 404 {
+            return Err(format!("HTTP Error: {} - {}", resp.status(), resp.text()?).into());
+        }
+        Ok(resp.json::<GetCacheHashResponse>()?)
+    }
+
     pub fn get_counter_caches(&self) -> Result<Vec<CacheDetails>, Box<dyn Error>> {
         let url = format!("{}/api/v1/counters-caches", self.base_url);
         let resp = self.get_sync_client().get(&url).send()?;
@@ -902,6 +943,15 @@ impl AeronCacheClient {
             return Err(format!("HTTP Error: {} - {}", resp.status(), resp.text().await?).into());
         }
         Ok(resp.json::<CancelItemRemovalResponse>().await?)
+    }
+
+    pub async fn get_counter_cache_hash_async(&self, cache_id: &str) -> Result<GetCacheHashResponse, Box<dyn Error>> {
+        let url = format!("{}/api/v1/counters/hash/{}", self.base_url, cache_id);
+        let resp = self.async_client.get(&url).send().await?;
+        if !resp.status().is_success() && resp.status() != 400 && resp.status() != 401 && resp.status() != 404 {
+            return Err(format!("HTTP Error: {} - {}", resp.status(), resp.text().await?).into());
+        }
+        Ok(resp.json::<GetCacheHashResponse>().await?)
     }
 
     pub async fn get_counter_caches_async(&self) -> Result<Vec<CacheDetails>, Box<dyn Error>> {
