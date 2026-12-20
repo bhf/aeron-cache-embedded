@@ -18,8 +18,8 @@
 use crate::{
     BulkCacheOpsRequest, BulkCacheOpsResponse, CacheDetails, CacheItem, CacheOperationResponse, CacheUpdateEvent,
     CancelItemRemovalResponse, ClearCacheResponse, CounterItem, CounterResponse, CounterUpdateEvent,
-    CreateResponse, DeleteCacheResponse, DeleteItemResponse, GetCacheResponse, GetCountersResponse,
-    GetItemResponse, PatchItemResponse, PutItemResponse, TimerInfo,
+    CreateResponse, DeleteCacheResponse, DeleteItemResponse, GetCacheHashResponse, GetCacheResponse,
+    GetCountersResponse, GetItemResponse, PatchItemResponse, PutItemResponse, TimerInfo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -94,6 +94,8 @@ struct EntriesData {
     items: Map<String, Value>,
     cache_id: String,
     status: String,
+    /// Content hash of the cache: the running hash on earlier batches, the full hash on the final batch.
+    hash: i64,
 }
 
 struct EntriesReq {
@@ -101,6 +103,7 @@ struct EntriesReq {
     items: Map<String, Value>,
     cache_id: String,
     status: String,
+    hash: i64,
 }
 
 struct StatsReq {
@@ -421,7 +424,19 @@ impl AeronBidiClient {
             .into_iter()
             .map(|(k, v)| CacheItem { key: k, value: value_to_string(&v) })
             .collect();
-        Ok(GetCacheResponse { cache_id: data.cache_id, operation_status: data.status, items })
+        Ok(GetCacheResponse { cache_id: data.cache_id, operation_status: data.status, items, hash: data.hash })
+    }
+
+    /// Content hash of a cache. The server replies with a single `hash` frame carrying the cache's
+    /// content hash, recomputed only when stale (mirrors the HTTP `get_cache_hash` endpoint and the
+    /// gateway `GatewayHash` message).
+    pub fn get_cache_hash(&self, cache_id: &str) -> Result<GetCacheHashResponse, Box<dyn Error>> {
+        let r = self.command("GET_CACHE_HASH", Some(cache_id), None, None, 0, 0)?;
+        Ok(GetCacheHashResponse {
+            cache_id: sv(&r, "cacheId"),
+            operation_status: sv(&r, "status"),
+            hash: r.get("hash").and_then(|v| v.as_i64()).unwrap_or(0),
+        })
     }
 
     /// Per-cache stats (one [`StatEntry`] per cache), streamed as one or more batches.
@@ -506,7 +521,18 @@ impl AeronBidiClient {
             .into_iter()
             .map(|(k, v)| CounterItem { key: k, value: value_to_i64(&v) })
             .collect();
-        Ok(GetCountersResponse { cache_id: data.cache_id, operation_status: data.status, items })
+        Ok(GetCountersResponse { cache_id: data.cache_id, operation_status: data.status, items, hash: data.hash })
+    }
+
+    /// Content hash of a counter cache. The server replies with a single `hash` frame (mirrors the
+    /// HTTP `get_counter_cache_hash` endpoint and the gateway `GatewayHash` message).
+    pub fn get_counter_cache_hash(&self, cache_id: &str) -> Result<GetCacheHashResponse, Box<dyn Error>> {
+        let r = self.command("GET_COUNTER_HASH", Some(cache_id), None, None, 0, 0)?;
+        Ok(GetCacheHashResponse {
+            cache_id: sv(&r, "cacheId"),
+            operation_status: sv(&r, "status"),
+            hash: r.get("hash").and_then(|v| v.as_i64()).unwrap_or(0),
+        })
     }
 
     /// Per-counter-cache stats (one [`StatEntry`] per counter cache).
@@ -709,7 +735,7 @@ impl AeronBidiClient {
         let (tx, rx) = channel();
         self.shared.pending_entries.lock().unwrap().insert(
             cid.clone(),
-            EntriesReq { sender: tx, items: Map::new(), cache_id: String::new(), status: String::new() },
+            EntriesReq { sender: tx, items: Map::new(), cache_id: String::new(), status: String::new(), hash: 0 },
         );
         let frame = json!({
             "type": "command",
@@ -841,6 +867,13 @@ fn dispatch(msg: &Value, shared: &Shared) {
                 let _ = tx.send(Ok(msg.clone()));
             }
         }
+        "hash" => {
+            // A content-hash reply is a single frame (not a batch), correlated like a command
+            // response, so it resolves the pending command registered by get_cache_hash.
+            if let Some(tx) = shared.pending_cmd.lock().unwrap().remove(&cid) {
+                let _ = tx.send(Ok(msg.clone()));
+            }
+        }
         "entries" => {
             let end_of_batch = msg.get("endOfBatch").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut map = shared.pending_entries.lock().unwrap();
@@ -852,9 +885,12 @@ fn dispatch(msg: &Value, shared: &Shared) {
                 }
                 req.cache_id = msg.get("cacheId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 req.status = msg.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if let Some(hash) = msg.get("hash").and_then(|v| v.as_i64()) {
+                    req.hash = hash;
+                }
                 if end_of_batch {
                     let req = map.remove(&cid).unwrap();
-                    let _ = req.sender.send(Ok(EntriesData { items: req.items, cache_id: req.cache_id, status: req.status }));
+                    let _ = req.sender.send(Ok(EntriesData { items: req.items, cache_id: req.cache_id, status: req.status, hash: req.hash }));
                 }
             }
         }
@@ -1204,7 +1240,7 @@ mod tests {
         let (tx, rx) = channel();
         shared.pending_entries.lock().unwrap().insert(
             "e1".to_string(),
-            EntriesReq { sender: tx, items: Map::new(), cache_id: String::new(), status: String::new() },
+            EntriesReq { sender: tx, items: Map::new(), cache_id: String::new(), status: String::new(), hash: 0 },
         );
         dispatch(&json!({"type": "entries", "correlationId": "e1", "status": "SUCCESS", "cacheId": "c1", "items": {"a": "1"}, "endOfBatch": false}), &shared);
         assert!(rx.try_recv().is_err(), "must not deliver before endOfBatch");

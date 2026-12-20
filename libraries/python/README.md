@@ -102,4 +102,5 @@ Like the Aeron transport, the bidi client also exposes `get_cache_items` / `get_
 (full snapshots) and `get_stats` / `get_counter_stats` (per-cache `StatEntry` lists). `get_caches()` /
 `get_counter_caches()` return `list[CacheDetails]` as on the HTTP client — the bidi transport has no
 dedicated list op, so the list is derived from the stats stream, which is how the HTTP endpoint keeps
-its list current too.
+its list current too. `get_cache_hash` / `get_counter_cache_hash` return the cache's content hash (as
+on the HTTP client), and `get_cache_items` / `get_counter_items` carry the same hash on their response.

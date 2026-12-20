@@ -149,7 +149,7 @@ describe('AeronCacheClient', () => {
     test('getCacheItems makes correct request', async () => {
         global.fetch = jest.fn().mockResolvedValue({
             ok: true,
-            json: async () => ({ cacheId: 'test-cache-get', operationStatus: 'SUCCESS', items: [{key: 'k1', value: 'v1'}] })
+            json: async () => ({ cacheId: 'test-cache-get', operationStatus: 'SUCCESS', items: [{key: 'k1', value: 'v1'}], hash: 3735928559 })
         });
 
         const response = await client.getCacheItems('test-cache-get');
@@ -157,6 +157,7 @@ describe('AeronCacheClient', () => {
         expect(response.cacheId).toBe('test-cache-get');
         expect(response.items.length).toBe(1);
         expect(response.items[0].key).toBe('k1');
+        expect(response.hash).toBe(3735928559);
     });
 
     test('getCacheHash makes correct request', async () => {

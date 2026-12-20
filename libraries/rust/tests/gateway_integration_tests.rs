@@ -145,6 +145,42 @@ fn get_cache_items_and_clear() {
 }
 
 #[test]
+fn get_cache_hash() {
+    let Some((_driver, client)) = connect() else { return };
+    let cache = unique("rs-it-hash");
+    client.create_cache(&cache).unwrap();
+    client.put_item(&cache, "a", "1").unwrap();
+    client.put_item(&cache, "b", "2").unwrap();
+
+    let resp = client.get_cache_hash(&cache).unwrap();
+    assert_eq!(resp.cache_id, cache);
+    assert_eq!(resp.operation_status, "SUCCESS");
+
+    // Backend content hasher is a no-op (always 0); cross-check the standalone hash against the
+    // hash carried on the get_cache_items stream rather than a specific value.
+    assert_eq!(client.get_cache_items(&cache).unwrap().hash, resp.hash);
+
+    client.delete_cache(&cache).unwrap();
+}
+
+#[test]
+fn get_counter_cache_hash() {
+    let Some((_driver, client)) = connect() else { return };
+    let cache = unique("rs-it-counter-hash");
+    client.create_counter_cache(&cache).unwrap();
+    client.put_counter(&cache, "hits", 3).unwrap();
+    client.put_counter(&cache, "misses", 7).unwrap();
+
+    let resp = client.get_counter_cache_hash(&cache).unwrap();
+    assert_eq!(resp.cache_id, cache);
+    assert_eq!(resp.operation_status, "SUCCESS");
+    // Backend content hasher is a no-op (always 0); the standalone counter-hash command round-trips and
+    // reports SUCCESS, which is what this test pins down (the gateway client has no get_counter_items).
+
+    client.delete_counter_cache(&cache).unwrap();
+}
+
+#[test]
 fn get_stats() {
     let Some((_driver, client)) = connect() else { return };
     let cache = unique("rs-it-stats");

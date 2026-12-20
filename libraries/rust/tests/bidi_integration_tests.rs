@@ -125,6 +125,52 @@ fn bidi_counter_lifecycle() {
 }
 
 #[test]
+fn bidi_get_cache_hash() {
+    let Some(url) = ws_url() else {
+        println!("Skipping bidi_get_cache_hash: AERON_CACHE_BASE_URL not set");
+        return;
+    };
+    let client = AeronBidiClient::connect(&url).expect("connect");
+    let cache_id = unique("bidi-rs-hash");
+
+    client.create_cache(&cache_id).unwrap();
+    client.put_item(&cache_id, "k1", "v1").unwrap();
+    client.put_item(&cache_id, "k2", "v2").unwrap();
+
+    let resp = client.get_cache_hash(&cache_id).unwrap();
+    assert_eq!(resp.cache_id, cache_id);
+    assert_eq!(resp.operation_status, "SUCCESS");
+
+    // Backend content hasher is a no-op (always 0); cross-check the standalone hash against the
+    // hash carried on the get_cache_items stream rather than a specific value.
+    assert_eq!(client.get_cache_items(&cache_id).unwrap().hash, resp.hash);
+    client.delete_cache(&cache_id).unwrap();
+}
+
+#[test]
+fn bidi_get_counter_cache_hash() {
+    let Some(url) = ws_url() else {
+        println!("Skipping bidi_get_counter_cache_hash: AERON_CACHE_BASE_URL not set");
+        return;
+    };
+    let client = AeronBidiClient::connect(&url).expect("connect");
+    let cache_id = unique("bidi-rs-counter-hash");
+
+    client.create_counter_cache(&cache_id).unwrap();
+    client.put_counter(&cache_id, "hits", 3).unwrap();
+    client.put_counter(&cache_id, "misses", 7).unwrap();
+
+    let resp = client.get_counter_cache_hash(&cache_id).unwrap();
+    assert_eq!(resp.cache_id, cache_id);
+    assert_eq!(resp.operation_status, "SUCCESS");
+
+    // Backend content hasher is a no-op (always 0); cross-check against the get_counter_items hash.
+    assert_eq!(client.get_counter_items(&cache_id).unwrap().hash, resp.hash);
+    client.clear_counter_cache(&cache_id).unwrap();
+    client.delete_counter_cache(&cache_id).unwrap();
+}
+
+#[test]
 fn bidi_get_stats() {
     let Some(url) = ws_url() else {
         println!("Skipping bidi_get_stats: AERON_CACHE_BASE_URL not set");

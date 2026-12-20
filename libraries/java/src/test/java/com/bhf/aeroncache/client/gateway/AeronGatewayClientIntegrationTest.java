@@ -17,6 +17,7 @@ import com.bhf.aeroncache.models.CreateResponse;
 import com.bhf.aeroncache.models.DeleteCacheResponse;
 import com.bhf.aeroncache.models.DeleteItemResponse;
 import com.bhf.aeroncache.models.GetCacheResponse;
+import com.bhf.aeroncache.models.GetCacheHashResponse;
 import com.bhf.aeroncache.models.GetItemResponse;
 import com.bhf.aeroncache.models.PutItemResponse;
 import com.bhf.aeroncache.models.TimerInfo;
@@ -112,6 +113,41 @@ class AeronGatewayClientIntegrationTest {
         assertTrue(afterClear.getItems().isEmpty(), "cache should be empty after clear");
 
         client.deleteCache(cacheId);
+    }
+
+    @Test
+    void getCacheHashReturnsContentHash() throws Exception {
+        final String cacheId = "it-hash-" + UUID.randomUUID();
+        client.createCache(cacheId);
+        client.putItem(cacheId, "a", "1");
+        client.putItem(cacheId, "b", "2");
+
+        final GetCacheHashResponse hashResp = client.getCacheHash(cacheId);
+        assertEquals(cacheId, hashResp.getCacheId());
+        assertEquals("SUCCESS", hashResp.getOperationStatus());
+
+        // Backend content hasher is a no-op (always 0); cross-check the standalone hash against the
+        // hash carried on the getCacheItems stream rather than a specific value.
+        assertEquals(hashResp.getHash(), client.getCacheItems(cacheId).getHash());
+
+        client.deleteCache(cacheId);
+    }
+
+    @Test
+    void getCounterCacheHashReturnsContentHash() throws Exception {
+        final String cacheId = "it-counter-hash-" + UUID.randomUUID();
+        client.createCounterCache(cacheId);
+        client.putCounter(cacheId, "hits", 3);
+        client.putCounter(cacheId, "misses", 7);
+
+        final GetCacheHashResponse hashResp = client.getCounterCacheHash(cacheId);
+        assertEquals(cacheId, hashResp.getCacheId());
+        assertEquals("SUCCESS", hashResp.getOperationStatus());
+        // Backend content hasher is a no-op (always 0); the standalone counter-hash command round-trips
+        // and reports SUCCESS, which is what this test pins down (the gateway client has no getCounterItems
+        // to cross-check against).
+
+        client.deleteCounterCache(cacheId);
     }
 
     @Test

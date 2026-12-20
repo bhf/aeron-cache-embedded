@@ -14,6 +14,7 @@ pub mod gateway_command_codec;
 pub mod gateway_command_response_codec;
 pub mod gateway_entries_codec;
 pub mod gateway_error_codec;
+pub mod gateway_hash_codec;
 pub mod gateway_stats_codec;
 pub mod gateway_stream_update_codec;
 pub mod gateway_subscribe_ack_codec;

@@ -114,6 +114,7 @@ class GetCacheResponse:
     cacheId: str
     operationStatus: str
     items: list[CacheItem]
+    hash: int = 0
 
     @classmethod
     def from_dict(cls, data: dict):
@@ -121,7 +122,8 @@ class GetCacheResponse:
         return cls(
             cacheId=data.get('cacheId'),
             operationStatus=data.get('operationStatus'),
-            items=items
+            items=items,
+            hash=data.get('hash', 0)
         )
 
 @dataclass
@@ -254,6 +256,7 @@ class GetCountersResponse:
     cacheId: str
     operationStatus: str
     items: list[CounterItem]
+    hash: int = 0
 
     @classmethod
     def from_dict(cls, data: dict):
@@ -261,5 +264,6 @@ class GetCountersResponse:
         return cls(
             cacheId=data.get('cacheId'),
             operationStatus=data.get('operationStatus'),
-            items=items
+            items=items,
+            hash=data.get('hash', 0)
         )

@@ -153,7 +153,7 @@ public class AeronCacheClientTest {
         stubFor(get(urlEqualTo("/api/v1/cache/test-cache-get"))
                 .willReturn(aResponse()
                         .withHeader("Content-Type", "application/json")
-                        .withBody("{\"cacheId\":\"test-cache-get\",\"operationStatus\":\"SUCCESS\",\"items\":[{\"key\":\"k1\",\"value\":\"v1\"}]}")));
+                        .withBody("{\"cacheId\":\"test-cache-get\",\"operationStatus\":\"SUCCESS\",\"items\":[{\"key\":\"k1\",\"value\":\"v1\"}],\"hash\":3735928559}")));
 
         GetCacheResponse response = client.getCacheItems("test-cache-get");
         assertNotNull(response);
@@ -161,6 +161,7 @@ public class AeronCacheClientTest {
         assertNotNull(response.getItems());
         assertEquals(1, response.getItems().size());
         assertEquals("k1", response.getItems().get(0).getKey());
+        assertEquals(3735928559L, response.getHash());
     }
 
     @Test

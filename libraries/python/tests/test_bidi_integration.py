@@ -127,6 +127,44 @@ async def test_bidi_get_caches():
 
 
 @pytest.mark.asyncio
+async def test_bidi_get_cache_hash():
+    async with AeronBidiClient(_ws_url()) as client:
+        cache_id = f"bidi-hash-{uuid.uuid4().hex[:8]}"
+        await client.create_cache(cache_id)
+        await client.put_item(cache_id, "k1", "v1")
+        await client.put_item(cache_id, "k2", "v2")
+
+        resp = await client.get_cache_hash(cache_id)
+        assert resp.cacheId == cache_id
+        assert resp.operationStatus == "SUCCESS"
+
+        # Backend content hasher is a no-op (always 0); cross-check the standalone hash against the
+        # hash carried on the get_cache_items stream rather than a specific value.
+        items = await client.get_cache_items(cache_id)
+        assert items.hash == resp.hash
+        await client.delete_cache(cache_id)
+
+
+@pytest.mark.asyncio
+async def test_bidi_get_counter_cache_hash():
+    async with AeronBidiClient(_ws_url()) as client:
+        cache_id = f"bidi-counter-hash-{uuid.uuid4().hex[:8]}"
+        await client.create_counter_cache(cache_id)
+        await client.put_counter(cache_id, "hits", 3)
+        await client.put_counter(cache_id, "misses", 7)
+
+        resp = await client.get_counter_cache_hash(cache_id)
+        assert resp.cacheId == cache_id
+        assert resp.operationStatus == "SUCCESS"
+
+        # Backend content hasher is a no-op (always 0); cross-check against the get_counter_items hash.
+        items = await client.get_counter_items(cache_id)
+        assert items.hash == resp.hash
+        await client.clear_counter_cache(cache_id)
+        await client.delete_counter_cache(cache_id)
+
+
+@pytest.mark.asyncio
 async def test_bidi_get_counter_caches():
     async with AeronBidiClient(_ws_url()) as client:
         cache_id = f"bidi-counter-caches-{uuid.uuid4().hex[:8]}"

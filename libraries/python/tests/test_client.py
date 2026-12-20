@@ -134,15 +134,16 @@ def test_get_cache(client):
     responses.add(
         responses.GET,
         "http://localhost:7070/api/v1/cache/test-cache",
-        json={"cacheId": "test-cache", "operationStatus": "SUCCESS", "items": [{"key": "my-key", "value": "my-value"}]},
+        json={"cacheId": "test-cache", "operationStatus": "SUCCESS", "items": [{"key": "my-key", "value": "my-value"}], "hash": 3735928559},
         status=200
     )
-    
+
     response = client.get_cache_items("test-cache")
     assert response.cacheId == "test-cache"
     assert len(response.items) == 1
     assert response.items[0].key == "my-key"
     assert response.items[0].value == "my-value"
+    assert response.hash == 3735928559
 
 @responses.activate
 def test_get_cache_hash(client):

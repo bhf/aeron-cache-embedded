@@ -154,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The Aeron transport also exposes operations not available over HTTP+WS: `get_cache_items` (full snapshot) and `get_stats` / `get_counter_stats`. `get_caches` / `get_counter_caches` return `Vec<CacheDetails>` as on the HTTP client — the gateway has no dedicated list op, so the list is derived from the stats response (the same way the HTTP endpoint keeps its list current).
+The Aeron transport also exposes operations not available over HTTP+WS: `get_cache_items` (full snapshot) and `get_stats` / `get_counter_stats`. `get_caches` / `get_counter_caches` return `Vec<CacheDetails>` as on the HTTP client — the gateway has no dedicated list op, so the list is derived from the stats response (the same way the HTTP endpoint keeps its list current). `get_cache_hash` / `get_counter_cache_hash` return the cache's content hash (as on the HTTP client), and `get_cache_items` carries the same hash on its `GetCacheResponse`.
 
 ### Aeron transport media
 
@@ -211,6 +211,8 @@ Like the Aeron transport, the bidi client also exposes `get_cache_items` / `get_
 per cache) rather than the HTTP aggregate `CacheStatsResponse`. `get_caches` / `get_counter_caches`
 return `Vec<CacheDetails>` as on the HTTP client — the bidi transport has no dedicated list op, so
 the list is derived from the stats stream (the same way the HTTP endpoint keeps its list current).
+`get_cache_hash` / `get_counter_cache_hash` return the cache's content hash (as on the HTTP client),
+and `get_cache_items` / `get_counter_items` carry the same hash on their response.
 
 ### Transport-neutral embedded caches
 

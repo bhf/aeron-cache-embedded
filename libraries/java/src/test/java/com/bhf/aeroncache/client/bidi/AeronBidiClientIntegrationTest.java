@@ -11,6 +11,7 @@ import com.bhf.aeroncache.models.CacheUpdateEvent;
 import com.bhf.aeroncache.models.CounterItem;
 import com.bhf.aeroncache.models.CounterUpdateEvent;
 import com.bhf.aeroncache.models.GetCacheResponse;
+import com.bhf.aeroncache.models.GetCacheHashResponse;
 import com.bhf.aeroncache.models.GetCountersResponse;
 import com.bhf.aeroncache.models.StatEntry;
 import com.bhf.aeroncache.models.TimerInfo;
@@ -150,6 +151,42 @@ class AeronBidiClientIntegrationTest {
         assertNotNull(details, "expected " + cacheId + " in getCaches()");
         assertTrue(details.getItemCount() >= 1, "itemCount should reflect the stored entry");
         client.deleteCache(cacheId);
+    }
+
+    @Test
+    void getCacheHash() throws Exception {
+        final String cacheId = "bidi-hash-" + UUID.randomUUID().toString().substring(0, 8);
+        client.createCache(cacheId);
+        client.putItem(cacheId, "k1", "v1");
+        client.putItem(cacheId, "k2", "v2");
+
+        final GetCacheHashResponse hashResp = client.getCacheHash(cacheId);
+        assertEquals(cacheId, hashResp.getCacheId());
+        assertEquals("SUCCESS", hashResp.getOperationStatus());
+
+        // The backend's content hasher is currently a no-op (always 0), so assert the standalone hash
+        // agrees with the hash carried on the getCacheItems stream rather than a specific value — this
+        // validates the plumbing and still holds once the backend ships a real hasher.
+        assertEquals(hashResp.getHash(), client.getCacheItems(cacheId).getHash());
+        client.deleteCache(cacheId);
+    }
+
+    @Test
+    void getCounterCacheHash() throws Exception {
+        final String cacheId = "bidi-counter-hash-" + UUID.randomUUID().toString().substring(0, 8);
+        client.createCounterCache(cacheId);
+        client.putCounter(cacheId, "hits", 3);
+        client.putCounter(cacheId, "misses", 7);
+
+        final GetCacheHashResponse hashResp = client.getCounterCacheHash(cacheId);
+        assertEquals(cacheId, hashResp.getCacheId());
+        assertEquals("SUCCESS", hashResp.getOperationStatus());
+
+        // Backend content hasher is a no-op (always 0); cross-check the standalone hash against the
+        // hash carried on the getCounterItems stream rather than a specific value.
+        assertEquals(hashResp.getHash(), client.getCounterItems(cacheId).getHash());
+        client.clearCounterCache(cacheId);
+        client.deleteCounterCache(cacheId);
     }
 
     @Test

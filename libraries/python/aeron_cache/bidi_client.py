@@ -25,6 +25,7 @@ from .models import (
     ClearCacheResponse,
     GetCacheResponse,
     GetCountersResponse,
+    GetCacheHashResponse,
     CacheItem,
     CounterItem,
     CounterResponse,
@@ -168,12 +169,20 @@ class AeronBidiClient:
             fut = self._pending.pop(cid, None)
             if fut is not None and not fut.done():
                 fut.set_result(msg)
+        elif msg_type == "hash":
+            # A content-hash reply is a single frame (not a batch), correlated like a command
+            # response, so it resolves the pending future registered by get_cache_hash.
+            fut = self._pending.pop(cid, None)
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
         elif msg_type == "entries":
             acc = self._entries.get(cid)
             if acc is not None:
                 acc["items"].update(msg.get("items") or {})
                 acc["cacheId"] = msg.get("cacheId")
                 acc["status"] = msg.get("status")
+                if msg.get("hash") is not None:
+                    acc["hash"] = msg.get("hash")
                 if msg.get("endOfBatch"):
                     self._entries.pop(cid, None)
                     if not acc["future"].done():
@@ -320,7 +329,7 @@ class AeronBidiClient:
     async def _batched(self, op, cache_id, kind):
         cid = str(uuid.uuid4())
         fut = asyncio.get_event_loop().create_future()
-        acc = {"items": {}, "stats": [], "cacheId": cache_id, "status": None, "future": fut}
+        acc = {"items": {}, "stats": [], "cacheId": cache_id, "status": None, "hash": 0, "future": fut}
         (self._entries if kind == "entries" else self._stats)[cid] = acc
         await self._send({
             "type": "command", "correlationId": cid, "op": op,
@@ -372,7 +381,17 @@ class AeronBidiClient:
     async def get_cache_items(self, cache_id) -> GetCacheResponse:
         acc = await self._batched("GET_CACHE_ENTRIES", cache_id, "entries")
         items = [CacheItem(key=k, value=v) for k, v in acc["items"].items()]
-        return GetCacheResponse(cacheId=acc.get("cacheId"), operationStatus=acc.get("status"), items=items)
+        return GetCacheResponse(cacheId=acc.get("cacheId"), operationStatus=acc.get("status"), items=items, hash=acc.get("hash", 0))
+
+    async def get_cache_hash(self, cache_id) -> GetCacheHashResponse:
+        """Get the content hash of a cache.
+
+        The server replies with a single ``hash`` frame carrying the cache's content hash,
+        recomputed only when stale (mirrors the HTTP get_cache_hash endpoint and the gateway
+        GatewayHash message).
+        """
+        r = await self._command("GET_CACHE_HASH", cache_id)
+        return GetCacheHashResponse(cacheId=r.get("cacheId"), operationStatus=r.get("status"), hash=r.get("hash", 0))
 
     async def get_stats(self) -> list:
         acc = await self._batched("GET_CACHE_STATS", None, "stats")
@@ -492,7 +511,16 @@ class AeronBidiClient:
     async def get_counter_items(self, cache_id) -> GetCountersResponse:
         acc = await self._batched("GET_COUNTER_ENTRIES", cache_id, "entries")
         items = [CounterItem(key=k, value=int(v)) for k, v in acc["items"].items()]
-        return GetCountersResponse(cacheId=acc.get("cacheId"), operationStatus=acc.get("status"), items=items)
+        return GetCountersResponse(cacheId=acc.get("cacheId"), operationStatus=acc.get("status"), items=items, hash=acc.get("hash", 0))
+
+    async def get_counter_cache_hash(self, cache_id) -> GetCacheHashResponse:
+        """Get the content hash of a counter cache.
+
+        The server replies with a single ``hash`` frame (mirrors the HTTP get_counter_cache_hash
+        endpoint and the gateway GatewayHash message).
+        """
+        r = await self._command("GET_COUNTER_HASH", cache_id)
+        return GetCacheHashResponse(cacheId=r.get("cacheId"), operationStatus=r.get("status"), hash=r.get("hash", 0))
 
     async def get_counter_stats(self) -> list:
         acc = await self._batched("GET_COUNTER_STATS", None, "stats")
