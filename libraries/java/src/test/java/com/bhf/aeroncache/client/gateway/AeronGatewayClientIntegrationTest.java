@@ -16,8 +16,10 @@ import com.bhf.aeroncache.models.CounterUpdateEvent;
 import com.bhf.aeroncache.models.CreateResponse;
 import com.bhf.aeroncache.models.DeleteCacheResponse;
 import com.bhf.aeroncache.models.DeleteItemResponse;
+import com.bhf.aeroncache.models.CounterItem;
 import com.bhf.aeroncache.models.GetCacheResponse;
 import com.bhf.aeroncache.models.GetCacheHashResponse;
+import com.bhf.aeroncache.models.GetCountersResponse;
 import com.bhf.aeroncache.models.GetItemResponse;
 import com.bhf.aeroncache.models.PutItemResponse;
 import com.bhf.aeroncache.models.TimerInfo;
@@ -31,6 +33,8 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -143,9 +147,30 @@ class AeronGatewayClientIntegrationTest {
         final GetCacheHashResponse hashResp = client.getCounterCacheHash(cacheId);
         assertEquals(cacheId, hashResp.getCacheId());
         assertEquals("SUCCESS", hashResp.getOperationStatus());
-        // Backend content hasher is a no-op (always 0); the standalone counter-hash command round-trips
-        // and reports SUCCESS, which is what this test pins down (the gateway client has no getCounterItems
-        // to cross-check against).
+
+        // Backend content hasher is a no-op (always 0); cross-check the standalone hash against the
+        // hash carried on the getCounterItems stream rather than a specific value.
+        assertEquals(hashResp.getHash(), client.getCounterItems(cacheId).getHash());
+
+        client.deleteCounterCache(cacheId);
+    }
+
+    @Test
+    void getCounterItemsReturnsAllEntries() throws Exception {
+        final String cacheId = "it-counter-entries-" + UUID.randomUUID();
+        client.createCounterCache(cacheId);
+        client.putCounter(cacheId, "hits", 10);
+        client.putCounter(cacheId, "misses", 3);
+
+        final GetCountersResponse all = client.getCounterItems(cacheId);
+        assertEquals(cacheId, all.getCacheId());
+        assertEquals("SUCCESS", all.getOperationStatus());
+        assertEquals(2, all.getItems().size());
+
+        final Map<String, Long> values = all.getItems().stream()
+                .collect(Collectors.toMap(CounterItem::getKey, CounterItem::getValue));
+        assertEquals(10L, values.get("hits"));
+        assertEquals(3L, values.get("misses"));
 
         client.deleteCounterCache(cacheId);
     }
