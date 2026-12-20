@@ -174,8 +174,31 @@ fn get_counter_cache_hash() {
     let resp = client.get_counter_cache_hash(&cache).unwrap();
     assert_eq!(resp.cache_id, cache);
     assert_eq!(resp.operation_status, "SUCCESS");
-    // Backend content hasher is a no-op (always 0); the standalone counter-hash command round-trips and
-    // reports SUCCESS, which is what this test pins down (the gateway client has no get_counter_items).
+
+    // Backend content hasher is a no-op (always 0); cross-check the standalone hash against the
+    // hash carried on the get_counter_items stream rather than a specific value.
+    assert_eq!(client.get_counter_items(&cache).unwrap().hash, resp.hash);
+
+    client.delete_counter_cache(&cache).unwrap();
+}
+
+#[test]
+fn get_counter_items_returns_all_entries() {
+    let Some((_driver, client)) = connect() else { return };
+    let cache = unique("rs-it-counter-entries");
+    client.create_counter_cache(&cache).unwrap();
+    client.put_counter(&cache, "hits", 10).unwrap();
+    client.put_counter(&cache, "misses", 3).unwrap();
+
+    let all = client.get_counter_items(&cache).unwrap();
+    assert_eq!(all.cache_id, cache);
+    assert_eq!(all.operation_status, "SUCCESS");
+    assert_eq!(all.items.len(), 2);
+
+    let hits = all.items.iter().find(|i| i.key == "hits").map(|i| i.value);
+    let misses = all.items.iter().find(|i| i.key == "misses").map(|i| i.value);
+    assert_eq!(hits, Some(10));
+    assert_eq!(misses, Some(3));
 
     client.delete_counter_cache(&cache).unwrap();
 }

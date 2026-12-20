@@ -11,7 +11,9 @@ import com.bhf.aeroncache.models.CacheItem;
 import com.bhf.aeroncache.models.CacheOperationRequest;
 import com.bhf.aeroncache.models.CacheOperationResponse;
 import com.bhf.aeroncache.models.CacheUpdateEvent;
+import com.bhf.aeroncache.models.CounterItem;
 import com.bhf.aeroncache.models.CounterUpdateEvent;
+import com.bhf.aeroncache.models.GetCountersResponse;
 import com.bhf.aeroncache.models.CreateResponse;
 import com.bhf.aeroncache.models.DeleteCacheResponse;
 import com.bhf.aeroncache.models.DeleteItemResponse;
@@ -94,6 +96,8 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
     private final Map<String, PendingCommand<?>> pendingCommands = new ConcurrentHashMap<>();
     // correlationId -> accumulating getEntries request
     private final Map<String, EntriesAccumulator> pendingEntries = new ConcurrentHashMap<>();
+    // correlationId -> accumulating getCounterEntries request
+    private final Map<String, CounterEntriesAccumulator> pendingCounterEntries = new ConcurrentHashMap<>();
     // correlationId -> pending getCacheHash request (single hash frame)
     private final Map<String, CompletableFuture<GetCacheHashResponse>> pendingHash = new ConcurrentHashMap<>();
     // correlationId -> accumulating getStats request
@@ -370,6 +374,24 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
 
     public GetCacheResponse getCacheItems(String cacheId) throws Exception {
         return await(getCacheItemsAsync(cacheId));
+    }
+
+    /**
+     * Fetch every entry in a counter cache. The gateway streams the counter entries in one or more
+     * {@code GatewayEntries} frames (mirroring the HTTP getCounterItems endpoint and the bidi
+     * counter-entries frame); batches accumulate until the end-of-batch frame completes the future.
+     */
+    public CompletableFuture<GetCountersResponse> getCounterItemsAsync(String cacheId) {
+        final String cid = UUID.randomUUID().toString();
+        final CompletableFuture<GetCountersResponse> future = new CompletableFuture<>();
+        pendingCounterEntries.put(cid, new CounterEntriesAccumulator(future));
+        scheduleTimeout(cid, future);
+        offer(() -> gatewayClient.getCounterEntries(cid, cacheId), future);
+        return future;
+    }
+
+    public GetCountersResponse getCounterItems(String cacheId) throws Exception {
+        return await(getCounterItemsAsync(cacheId));
     }
 
     /**
@@ -801,6 +823,20 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
         }
     }
 
+    private final class CounterEntriesAccumulator {
+        final CompletableFuture<GetCountersResponse> future;
+        final List<CounterItem> items = new ArrayList<>();
+        volatile String cacheId;
+        volatile OperationStatus status;
+        // Content hash of the counter cache: the running hash on earlier batches, the full hash on the
+        // final (end-of-batch) frame (mirrors the gateway's GatewayEntries.hash).
+        volatile long hash;
+
+        CounterEntriesAccumulator(CompletableFuture<GetCountersResponse> future) {
+            this.future = future;
+        }
+    }
+
     private final class StatsAccumulator {
         final CompletableFuture<List<GatewayStat>> future;
         final List<GatewayStat> stats = new ArrayList<>();
@@ -862,6 +898,7 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
             if (!future.isDone()) {
                 pendingCommands.remove(correlationId);
                 pendingEntries.remove(correlationId);
+                pendingCounterEntries.remove(correlationId);
                 pendingHash.remove(correlationId);
                 pendingStats.remove(correlationId);
                 pendingTimers.remove(correlationId);
@@ -918,6 +955,8 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
         pendingCommands.clear();
         pendingEntries.values().forEach(a -> a.future.completeExceptionally(cause));
         pendingEntries.clear();
+        pendingCounterEntries.values().forEach(a -> a.future.completeExceptionally(cause));
+        pendingCounterEntries.clear();
         pendingHash.values().forEach(f -> f.completeExceptionally(cause));
         pendingHash.clear();
         pendingStats.values().forEach(a -> a.future.completeExceptionally(cause));
@@ -989,6 +1028,18 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
         return r;
     }
 
+    /** Parse a gateway counter-entry value (the long rendered as a string) back to its numeric value. */
+    private static long parseCounterValue(String value) {
+        if (value == null || value.isEmpty()) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
     private static DeleteCacheResponse deleteCacheResponse(String cacheId, OperationStatus status) {
         final DeleteCacheResponse r = new DeleteCacheResponse();
         r.setCacheId(cacheId);
@@ -1048,21 +1099,40 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
         @Override
         public void onEntries(String correlationId, OperationStatus status, String cacheId, Map<String, String> items, boolean endOfBatch, long hash) {
             final EntriesAccumulator acc = pendingEntries.get(correlationId);
-            if (acc == null) {
+            if (acc != null) {
+                acc.status = status;
+                acc.cacheId = cacheId;
+                acc.hash = hash;
+                items.forEach((k, v) -> acc.items.add(new CacheItem(k, v)));
+                if (endOfBatch) {
+                    pendingEntries.remove(correlationId);
+                    final GetCacheResponse response = new GetCacheResponse();
+                    response.setCacheId(cacheId);
+                    response.setOperationStatus(status.name());
+                    response.setItems(acc.items);
+                    response.setHash(acc.hash);
+                    acc.future.complete(response);
+                }
                 return;
             }
-            acc.status = status;
-            acc.cacheId = cacheId;
-            acc.hash = hash;
-            items.forEach((k, v) -> acc.items.add(new CacheItem(k, v)));
+            // Counter caches stream their entries through the same GatewayEntries frame; route them to
+            // the pending getCounterItems request, parsing each value as the counter's long.
+            final CounterEntriesAccumulator counterAcc = pendingCounterEntries.get(correlationId);
+            if (counterAcc == null) {
+                return;
+            }
+            counterAcc.status = status;
+            counterAcc.cacheId = cacheId;
+            counterAcc.hash = hash;
+            items.forEach((k, v) -> counterAcc.items.add(new CounterItem(k, parseCounterValue(v))));
             if (endOfBatch) {
-                pendingEntries.remove(correlationId);
-                final GetCacheResponse response = new GetCacheResponse();
+                pendingCounterEntries.remove(correlationId);
+                final GetCountersResponse response = new GetCountersResponse();
                 response.setCacheId(cacheId);
                 response.setOperationStatus(status.name());
-                response.setItems(acc.items);
-                response.setHash(acc.hash);
-                acc.future.complete(response);
+                response.setItems(counterAcc.items);
+                response.setHash(counterAcc.hash);
+                counterAcc.future.complete(response);
             }
         }
 
@@ -1167,6 +1237,11 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
             final EntriesAccumulator entries = pendingEntries.remove(correlationId);
             if (entries != null) {
                 entries.future.completeExceptionally(error);
+                return;
+            }
+            final CounterEntriesAccumulator counterEntries = pendingCounterEntries.remove(correlationId);
+            if (counterEntries != null) {
+                counterEntries.future.completeExceptionally(error);
                 return;
             }
             final StatsAccumulator stats = pendingStats.remove(correlationId);
