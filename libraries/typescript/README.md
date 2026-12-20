@@ -106,7 +106,8 @@ async function main() {
     await client.createCache('my-cache');
     await client.putItem('my-cache', 'key', 'value');
     console.log((await client.getItem('my-cache', 'key')).value);   // 'value'
-    console.log(await client.getCacheItems('my-cache'));            // GetCacheResponse
+    console.log(await client.getCacheItems('my-cache'));            // GetCacheResponse (carries content hash)
+    console.log((await client.getCacheHash('my-cache')).hash);      // content hash (as on the HTTP client)
     console.log(await client.getStats());                          // StatEntry[] (per-cache)
     console.log(await client.getCaches());                         // CacheDetails[] (derived from stats)
 

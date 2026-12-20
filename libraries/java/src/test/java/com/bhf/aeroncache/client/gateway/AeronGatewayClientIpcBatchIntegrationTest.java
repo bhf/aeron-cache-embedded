@@ -313,7 +313,7 @@ class AeronGatewayClientIpcBatchIntegrationTest {
         }
 
         @Override
-        public void onEntries(String correlationId, OperationStatus status, String cacheId, Map<String, String> items, boolean endOfBatch) {
+        public void onEntries(String correlationId, OperationStatus status, String cacheId, Map<String, String> items, boolean endOfBatch, long hash) {
             final EntriesCapture capture = entries.get(correlationId);
             if (capture == null) {
                 return;

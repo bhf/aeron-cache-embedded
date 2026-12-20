@@ -101,6 +101,7 @@ export interface GetCacheResponse {
     cacheId: string;
     operationStatus: string;
     items: CacheItem[];
+    hash: number;
 }
 
 export interface ClearCacheResponse {
@@ -206,6 +207,7 @@ export interface GetCountersResponse {
     cacheId: string;
     operationStatus: string;
     items: CounterItem[];
+    hash: number;
 }
 
 // --- Timers ---

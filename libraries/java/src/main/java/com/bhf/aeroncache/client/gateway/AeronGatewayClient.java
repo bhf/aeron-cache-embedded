@@ -17,6 +17,7 @@ import com.bhf.aeroncache.models.DeleteCacheResponse;
 import com.bhf.aeroncache.models.DeleteItemResponse;
 import com.bhf.aeroncache.models.TimerInfo;
 import com.bhf.aeroncache.models.GetCacheResponse;
+import com.bhf.aeroncache.models.GetCacheHashResponse;
 import com.bhf.aeroncache.models.GetItemResponse;
 import com.bhf.aeroncache.models.CounterResponse;
 import com.bhf.aeroncache.models.ClearCacheResponse;
@@ -93,6 +94,8 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
     private final Map<String, PendingCommand<?>> pendingCommands = new ConcurrentHashMap<>();
     // correlationId -> accumulating getEntries request
     private final Map<String, EntriesAccumulator> pendingEntries = new ConcurrentHashMap<>();
+    // correlationId -> pending getCacheHash request (single hash frame)
+    private final Map<String, CompletableFuture<GetCacheHashResponse>> pendingHash = new ConcurrentHashMap<>();
     // correlationId -> accumulating getStats request
     private final Map<String, StatsAccumulator> pendingStats = new ConcurrentHashMap<>();
     // correlationId -> accumulating getTimers request
@@ -367,6 +370,41 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
 
     public GetCacheResponse getCacheItems(String cacheId) throws Exception {
         return await(getCacheItemsAsync(cacheId));
+    }
+
+    /**
+     * Request the content hash of a cache. The gateway replies with a single {@code GatewayHash} frame
+     * carrying the cache's content hash, recomputed only when stale (mirrors the HTTP getCacheHash
+     * endpoint and the bidi hash frame).
+     */
+    public CompletableFuture<GetCacheHashResponse> getCacheHashAsync(String cacheId) {
+        final String cid = UUID.randomUUID().toString();
+        final CompletableFuture<GetCacheHashResponse> future = new CompletableFuture<>();
+        pendingHash.put(cid, future);
+        scheduleTimeout(cid, future);
+        offer(() -> gatewayClient.getCacheHash(cid, cacheId), future);
+        return future;
+    }
+
+    public GetCacheHashResponse getCacheHash(String cacheId) throws Exception {
+        return await(getCacheHashAsync(cacheId));
+    }
+
+    /**
+     * Request the content hash of a counter cache. The gateway replies with a single {@code GatewayHash}
+     * frame (mirrors the HTTP getCounterCacheHash endpoint and the bidi hash frame).
+     */
+    public CompletableFuture<GetCacheHashResponse> getCounterCacheHashAsync(String cacheId) {
+        final String cid = UUID.randomUUID().toString();
+        final CompletableFuture<GetCacheHashResponse> future = new CompletableFuture<>();
+        pendingHash.put(cid, future);
+        scheduleTimeout(cid, future);
+        offer(() -> gatewayClient.getCounterCacheHash(cid, cacheId), future);
+        return future;
+    }
+
+    public GetCacheHashResponse getCounterCacheHash(String cacheId) throws Exception {
+        return await(getCounterCacheHashAsync(cacheId));
     }
 
     public CompletableFuture<List<GatewayStat>> getStatsAsync() {
@@ -754,6 +792,9 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
         final List<CacheItem> items = new ArrayList<>();
         volatile String cacheId;
         volatile OperationStatus status;
+        // Content hash of the cache: the running hash on earlier batches, the full hash on the final
+        // (end-of-batch) frame (mirrors the gateway's GatewayEntries.hash).
+        volatile long hash;
 
         EntriesAccumulator(CompletableFuture<GetCacheResponse> future) {
             this.future = future;
@@ -821,6 +862,7 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
             if (!future.isDone()) {
                 pendingCommands.remove(correlationId);
                 pendingEntries.remove(correlationId);
+                pendingHash.remove(correlationId);
                 pendingStats.remove(correlationId);
                 pendingTimers.remove(correlationId);
                 pendingBulk.remove(correlationId);
@@ -876,6 +918,8 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
         pendingCommands.clear();
         pendingEntries.values().forEach(a -> a.future.completeExceptionally(cause));
         pendingEntries.clear();
+        pendingHash.values().forEach(f -> f.completeExceptionally(cause));
+        pendingHash.clear();
         pendingStats.values().forEach(a -> a.future.completeExceptionally(cause));
         pendingStats.clear();
         pendingTimers.values().forEach(a -> a.future.completeExceptionally(cause));
@@ -1002,13 +1046,14 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
         }
 
         @Override
-        public void onEntries(String correlationId, OperationStatus status, String cacheId, Map<String, String> items, boolean endOfBatch) {
+        public void onEntries(String correlationId, OperationStatus status, String cacheId, Map<String, String> items, boolean endOfBatch, long hash) {
             final EntriesAccumulator acc = pendingEntries.get(correlationId);
             if (acc == null) {
                 return;
             }
             acc.status = status;
             acc.cacheId = cacheId;
+            acc.hash = hash;
             items.forEach((k, v) -> acc.items.add(new CacheItem(k, v)));
             if (endOfBatch) {
                 pendingEntries.remove(correlationId);
@@ -1016,8 +1061,22 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
                 response.setCacheId(cacheId);
                 response.setOperationStatus(status.name());
                 response.setItems(acc.items);
+                response.setHash(acc.hash);
                 acc.future.complete(response);
             }
+        }
+
+        @Override
+        public void onHash(String correlationId, OperationStatus status, String cacheId, long hash) {
+            final CompletableFuture<GetCacheHashResponse> future = pendingHash.remove(correlationId);
+            if (future == null) {
+                return;
+            }
+            final GetCacheHashResponse response = new GetCacheHashResponse();
+            response.setCacheId(cacheId);
+            response.setOperationStatus(status.name());
+            response.setHash(hash);
+            future.complete(response);
         }
 
         @Override

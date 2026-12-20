@@ -16,6 +16,7 @@ import com.bhf.aeroncache.models.DeleteCacheResponse;
 import com.bhf.aeroncache.models.DeleteItemResponse;
 import com.bhf.aeroncache.models.GetCacheResponse;
 import com.bhf.aeroncache.models.GetCountersResponse;
+import com.bhf.aeroncache.models.GetCacheHashResponse;
 import com.bhf.aeroncache.models.GetItemResponse;
 import com.bhf.aeroncache.models.PatchItemResponse;
 import com.bhf.aeroncache.models.PutItemResponse;
@@ -88,6 +89,7 @@ public class AeronBidiClient implements AutoCloseable {
     private static final String REMOVE_CACHE_ENTRY = "REMOVE_CACHE_ENTRY";
     private static final String CANCEL_CACHE_ITEM_REMOVAL = "CANCEL_CACHE_ITEM_REMOVAL";
     private static final String GET_CACHE_ENTRIES = "GET_CACHE_ENTRIES";
+    private static final String GET_CACHE_HASH = "GET_CACHE_HASH";
     private static final String GET_CACHE_STATS = "GET_CACHE_STATS";
     private static final String GET_TIMERS = "GET_TIMERS";
     private static final String CREATE_COUNTER_CACHE = "CREATE_COUNTER_CACHE";
@@ -98,6 +100,7 @@ public class AeronBidiClient implements AutoCloseable {
     private static final String REMOVE_COUNTER_ENTRY = "REMOVE_COUNTER_ENTRY";
     private static final String CANCEL_COUNTER_ITEM_REMOVAL = "CANCEL_COUNTER_ITEM_REMOVAL";
     private static final String GET_COUNTER_ENTRIES = "GET_COUNTER_ENTRIES";
+    private static final String GET_COUNTER_HASH = "GET_COUNTER_HASH";
     private static final String GET_COUNTER_STATS = "GET_COUNTER_STATS";
     private static final String INCREMENT_COUNTER_ENTRY = "INCREMENT_COUNTER_ENTRY";
     private static final String DECREMENT_COUNTER_ENTRY = "DECREMENT_COUNTER_ENTRY";
@@ -341,12 +344,26 @@ public class AeronBidiClient implements AutoCloseable {
             response.setCacheId(acc.cacheId);
             response.setOperationStatus(acc.status);
             response.setItems(items);
+            response.setHash(acc.hash);
             return response;
         });
     }
 
     public GetCacheResponse getCacheItems(String cacheId) throws Exception {
         return await(getCacheItemsAsync(cacheId));
+    }
+
+    /**
+     * Get the content hash of a cache. The server replies with a single {@code hash} frame carrying
+     * the cache's content hash, recomputed only when stale (mirrors the HTTP getCacheHash endpoint
+     * and the gateway GatewayHash message).
+     */
+    public CompletableFuture<GetCacheHashResponse> getCacheHashAsync(String cacheId) {
+        return command(GET_CACHE_HASH, cacheId, null, null, 0, 0).thenApply(this::toHashResponse);
+    }
+
+    public GetCacheHashResponse getCacheHash(String cacheId) throws Exception {
+        return await(getCacheHashAsync(cacheId));
     }
 
     public CompletableFuture<List<StatEntry>> getStatsAsync() {
@@ -482,12 +499,25 @@ public class AeronBidiClient implements AutoCloseable {
             response.setCacheId(acc.cacheId);
             response.setOperationStatus(acc.status);
             response.setItems(items);
+            response.setHash(acc.hash);
             return response;
         });
     }
 
     public GetCountersResponse getCounterItems(String cacheId) throws Exception {
         return await(getCounterItemsAsync(cacheId));
+    }
+
+    /**
+     * Get the content hash of a counter cache. The server replies with a single {@code hash} frame
+     * (mirrors the HTTP getCounterCacheHash endpoint and the gateway GatewayHash message).
+     */
+    public CompletableFuture<GetCacheHashResponse> getCounterCacheHashAsync(String cacheId) {
+        return command(GET_COUNTER_HASH, cacheId, null, null, 0, 0).thenApply(this::toHashResponse);
+    }
+
+    public GetCacheHashResponse getCounterCacheHash(String cacheId) throws Exception {
+        return await(getCounterCacheHashAsync(cacheId));
     }
 
     public CompletableFuture<List<StatEntry>> getCounterStatsAsync() {
@@ -777,6 +807,14 @@ public class AeronBidiClient implements AutoCloseable {
                     fut.complete(msg);
                 }
             }
+            case "hash" -> {
+                // A content-hash reply is a single frame (not a batch), correlated like a command
+                // response, so it completes the pending command future registered by getCacheHash.
+                final CompletableFuture<JsonNode> fut = pendingCommands.remove(cid);
+                if (fut != null) {
+                    fut.complete(msg);
+                }
+            }
             case "entries" -> {
                 final EntriesAccumulator acc = pendingEntries.get(cid);
                 if (acc != null) {
@@ -786,6 +824,9 @@ public class AeronBidiClient implements AutoCloseable {
                     }
                     acc.cacheId = text(msg, "cacheId");
                     acc.status = text(msg, "status");
+                    if (msg.hasNonNull("hash")) {
+                        acc.hash = msg.get("hash").asLong(acc.hash);
+                    }
                     if (msg.path("endOfBatch").asBoolean(false)) {
                         pendingEntries.remove(cid);
                         acc.future.complete(acc);
@@ -984,6 +1025,9 @@ public class AeronBidiClient implements AutoCloseable {
         final Map<String, JsonNode> items = new LinkedHashMap<>();
         volatile String cacheId;
         volatile String status;
+        // Content hash of the cache: the running hash on earlier batches, the full hash on the final
+        // batch (mirrors the server's BidiEntries.hash).
+        volatile long hash;
 
         EntriesAccumulator(String cacheId) {
             this.cacheId = cacheId;
@@ -1031,6 +1075,14 @@ public class AeronBidiClient implements AutoCloseable {
     private static String text(JsonNode node, String field) {
         final JsonNode v = node.get(field);
         return v == null || v.isNull() ? null : v.asText();
+    }
+
+    private GetCacheHashResponse toHashResponse(JsonNode msg) {
+        final GetCacheHashResponse response = new GetCacheHashResponse();
+        response.setCacheId(text(msg, "cacheId"));
+        response.setOperationStatus(text(msg, "status"));
+        response.setHash(msg.path("hash").asLong(0L));
+        return response;
     }
 
     private static StatEntry statEntry(JsonNode node) {

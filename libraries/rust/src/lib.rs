@@ -48,6 +48,8 @@ pub struct GetCacheResponse {
     pub cache_id: String,
     pub operation_status: String,
     pub items: Vec<CacheItem>,
+    #[serde(default)]
+    pub hash: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -324,6 +326,8 @@ pub struct GetCountersResponse {
     pub cache_id: String,
     pub operation_status: String,
     pub items: Vec<CounterItem>,
+    #[serde(default)]
+    pub hash: i64,
 }
 
 pub struct AeronCacheClient {
