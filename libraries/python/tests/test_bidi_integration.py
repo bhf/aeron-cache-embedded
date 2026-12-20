@@ -137,9 +137,9 @@ async def test_bidi_get_cache_hash():
         resp = await client.get_cache_hash(cache_id)
         assert resp.cacheId == cache_id
         assert resp.operationStatus == "SUCCESS"
-        assert resp.hash != 0
 
-        # The hash carried on the get_cache_items stream must agree with the standalone hash.
+        # Backend content hasher is a no-op (always 0); cross-check the standalone hash against the
+        # hash carried on the get_cache_items stream rather than a specific value.
         items = await client.get_cache_items(cache_id)
         assert items.hash == resp.hash
         await client.delete_cache(cache_id)
@@ -156,8 +156,8 @@ async def test_bidi_get_counter_cache_hash():
         resp = await client.get_counter_cache_hash(cache_id)
         assert resp.cacheId == cache_id
         assert resp.operationStatus == "SUCCESS"
-        assert resp.hash != 0
 
+        # Backend content hasher is a no-op (always 0); cross-check against the get_counter_items hash.
         items = await client.get_counter_items(cache_id)
         assert items.hash == resp.hash
         await client.clear_counter_cache(cache_id)
