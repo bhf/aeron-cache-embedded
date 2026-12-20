@@ -130,7 +130,7 @@ try (AeronGatewayClient client = AeronGatewayClient.connectIpc(aeronDir)) {
 
 For IPC there is no embedded media driver to launch and no host/port to reach — `connectIpc` connects to the driver already running at `aeronDir`, which must be the same one the gateway server was started with.
 
-The Aeron transport also exposes operations not available over HTTP+WS: `getCacheItems` (full snapshot), `getStats` / `getCounterStats`, and `clearCache`. `getCaches()` / `getCounterCaches()` return `List<CacheDetails>` (cacheId, itemCount) as on the HTTP client — the gateway has no dedicated list op, so the list is derived from the stats response, which is how the HTTP endpoint keeps its list current too. `getCacheHash` / `getCounterCacheHash` return the cache's content hash (as on the HTTP client), and `getCacheItems` carries the same hash on its `GetCacheResponse`.
+The Aeron transport also exposes operations not available over HTTP+WS: `getCacheItems` / `getCounterItems` (full snapshots), `getStats` / `getCounterStats`, and `clearCache`. `getCaches()` / `getCounterCaches()` return `List<CacheDetails>` (cacheId, itemCount) as on the HTTP client — the gateway has no dedicated list op, so the list is derived from the stats response, which is how the HTTP endpoint keeps its list current too. `getCacheHash` / `getCounterCacheHash` return the cache's content hash (as on the HTTP client), and `getCacheItems` / `getCounterItems` carry the same hash on their response.
 
 ### Bidirectional WebSocket usage
 

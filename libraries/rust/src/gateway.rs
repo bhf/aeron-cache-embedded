@@ -18,8 +18,9 @@ use crate::gateway_messages::{
 };
 use crate::{
     BulkCacheOpsRequest, BulkCacheOpsResponse, CacheDetails, CacheItem, CacheOperationResponse,
-    CacheUpdateEvent, CounterResponse, CounterUpdateEvent, CreateResponse, DeleteCacheResponse,
-    DeleteItemResponse, GetCacheHashResponse, GetCacheResponse, GetItemResponse, PutItemResponse,
+    CacheUpdateEvent, CounterItem, CounterResponse, CounterUpdateEvent, CreateResponse,
+    DeleteCacheResponse, DeleteItemResponse, GetCacheHashResponse, GetCacheResponse,
+    GetCountersResponse, GetItemResponse, PutItemResponse,
 };
 use rusteron_client::*;
 use std::collections::HashMap;
@@ -131,6 +132,7 @@ mod msg {
     pub const ADD_COUNTER_ENTRY: u16 = 102;
     pub const GET_COUNTER_ENTRY: u16 = 103;
     pub const DELETE_COUNTER_CACHE: u16 = 105;
+    pub const GET_COUNTER_ENTRIES: u16 = 106;
     pub const GET_COUNTER_STATS: u16 = 109;
     pub const REMOVE_COUNTER_ENTRY: u16 = 110;
     pub const INCREMENT_COUNTER_ENTRY: u16 = 111;
@@ -186,6 +188,16 @@ struct EntriesReq {
     hash: i64,
 }
 
+struct CounterEntriesReq {
+    sender: Sender<Result<GetCountersResponse, String>>,
+    items: Vec<CounterItem>,
+    cache_id: String,
+    status: String,
+    /// Content hash of the counter cache: the running hash on earlier batches, the full hash on the
+    /// final batch.
+    hash: i64,
+}
+
 struct StatsReq {
     sender: Sender<Result<Vec<GatewayStat>, String>>,
     stats: Vec<GatewayStat>,
@@ -206,6 +218,9 @@ struct BulkReq {
 struct Shared {
     pending_cmd: Mutex<HashMap<String, Sender<CmdOutcome>>>,
     pending_entries: Mutex<HashMap<String, EntriesReq>>,
+    /// Pending getCounterItems requests, accumulating across `GatewayEntries` batches (counter caches
+    /// stream their entries through the same frame as regular caches).
+    pending_counter_entries: Mutex<HashMap<String, CounterEntriesReq>>,
     /// Pending getCacheHash requests, completed by a single `GatewayHash` frame.
     pending_hash: Mutex<HashMap<String, Sender<Result<GetCacheHashResponse, String>>>>,
     pending_stats: Mutex<HashMap<String, StatsReq>>,
@@ -228,6 +243,7 @@ impl Shared {
         Shared {
             pending_cmd: Mutex::new(HashMap::new()),
             pending_entries: Mutex::new(HashMap::new()),
+            pending_counter_entries: Mutex::new(HashMap::new()),
             pending_hash: Mutex::new(HashMap::new()),
             pending_stats: Mutex::new(HashMap::new()),
             pending_timers: Mutex::new(HashMap::new()),
@@ -247,6 +263,9 @@ impl Shared {
             let _ = tx.send(Err(msg.to_string()));
         }
         for (_, req) in self.pending_entries.lock().unwrap().drain() {
+            let _ = req.sender.send(Err(msg.to_string()));
+        }
+        for (_, req) in self.pending_counter_entries.lock().unwrap().drain() {
             let _ = req.sender.send(Err(msg.to_string()));
         }
         for (_, tx) in self.pending_hash.lock().unwrap().drain() {
@@ -530,6 +549,24 @@ impl AeronGatewayClient {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(e)) => { self.shared.pending_entries.lock().unwrap().remove(&cid); Err(e.into()) }
             Err(_) => { self.shared.pending_entries.lock().unwrap().remove(&cid); Err("gateway request timed out".into()) }
+        }
+    }
+
+    /// Full snapshot of a counter cache's entries (streamed as one or more batches, mirroring the HTTP
+    /// `get_counter_items` endpoint and the bidi counter-entries frame).
+    pub fn get_counter_items(&self, cache_id: &str) -> Result<GetCountersResponse, Box<dyn Error>> {
+        let cid = new_correlation_id();
+        let (tx, rx) = channel();
+        self.shared.pending_counter_entries.lock().unwrap().insert(
+            cid.clone(),
+            CounterEntriesReq { sender: tx, items: Vec::new(), cache_id: String::new(), status: String::new(), hash: 0 },
+        );
+        let frame = encode_command(msg::GET_COUNTER_ENTRIES, 0, 0, &cid, cache_id, "", "");
+        offer_frame(&self.publication, &frame, self.request_timeout)?;
+        match rx.recv_timeout(self.request_timeout) {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(e)) => { self.shared.pending_counter_entries.lock().unwrap().remove(&cid); Err(e.into()) }
+            Err(_) => { self.shared.pending_counter_entries.lock().unwrap().remove(&cid); Err("gateway request timed out".into()) }
         }
     }
 
@@ -1156,6 +1193,8 @@ fn dispatch(data: &[u8], shared: &Shared) {
                 let _ = tx.send(Err(err.clone()));
             } else if let Some(req) = shared.pending_entries.lock().unwrap().remove(&correlation_id) {
                 let _ = req.sender.send(Err(err.clone()));
+            } else if let Some(req) = shared.pending_counter_entries.lock().unwrap().remove(&correlation_id) {
+                let _ = req.sender.send(Err(err.clone()));
             } else if let Some(tx) = shared.pending_hash.lock().unwrap().remove(&correlation_id) {
                 let _ = tx.send(Err(err.clone()));
             } else if let Some(req) = shared.pending_stats.lock().unwrap().remove(&correlation_id) {
@@ -1296,15 +1335,40 @@ fn decode_entries(header: message_header_codec::decoder::MessageHeaderDecoder<Re
     let correlation_id = read_str(dec.correlation_id_decoder(), |c| dec.correlation_id_slice(c));
     let cache_id = read_str(dec.cache_id_decoder(), |c| dec.cache_id_slice(c));
 
-    let mut map = shared.pending_entries.lock().unwrap();
+    {
+        let mut map = shared.pending_entries.lock().unwrap();
+        if let Some(req) = map.get_mut(&correlation_id) {
+            req.items.extend(batch);
+            req.cache_id = cache_id;
+            req.status = status;
+            req.hash = hash;
+            if end_of_batch {
+                let req = map.remove(&correlation_id).unwrap();
+                let _ = req.sender.send(Ok(GetCacheResponse {
+                    cache_id: req.cache_id,
+                    operation_status: req.status,
+                    items: req.items,
+                    hash: req.hash,
+                }));
+            }
+            return;
+        }
+    }
+
+    // Counter caches stream their entries through the same GatewayEntries frame; route them to the
+    // pending getCounterItems request, parsing each value as the counter's i64.
+    let mut map = shared.pending_counter_entries.lock().unwrap();
     if let Some(req) = map.get_mut(&correlation_id) {
-        req.items.extend(batch);
+        req.items.extend(batch.into_iter().map(|item| CounterItem {
+            key: item.key,
+            value: parse_counter_value(&item.value),
+        }));
         req.cache_id = cache_id;
         req.status = status;
         req.hash = hash;
         if end_of_batch {
             let req = map.remove(&correlation_id).unwrap();
-            let _ = req.sender.send(Ok(GetCacheResponse {
+            let _ = req.sender.send(Ok(GetCountersResponse {
                 cache_id: req.cache_id,
                 operation_status: req.status,
                 items: req.items,
@@ -1312,6 +1376,11 @@ fn decode_entries(header: message_header_codec::decoder::MessageHeaderDecoder<Re
             }));
         }
     }
+}
+
+/// Parse a gateway counter-entry value (the i64 rendered as a string) back to its numeric value.
+fn parse_counter_value(value: &str) -> i64 {
+    value.trim().parse::<i64>().unwrap_or(0)
 }
 
 fn decode_hash(header: message_header_codec::decoder::MessageHeaderDecoder<ReadBuf>, shared: &Shared) {
