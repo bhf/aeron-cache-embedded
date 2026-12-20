@@ -145,6 +145,41 @@ fn get_cache_items_and_clear() {
 }
 
 #[test]
+fn get_cache_hash() {
+    let Some((_driver, client)) = connect() else { return };
+    let cache = unique("rs-it-hash");
+    client.create_cache(&cache).unwrap();
+    client.put_item(&cache, "a", "1").unwrap();
+    client.put_item(&cache, "b", "2").unwrap();
+
+    let resp = client.get_cache_hash(&cache).unwrap();
+    assert_eq!(resp.cache_id, cache);
+    assert_eq!(resp.operation_status, "SUCCESS");
+    assert_ne!(resp.hash, 0, "hash should be non-zero for a populated cache");
+
+    // The hash carried on the get_cache_items stream must agree with the standalone hash.
+    assert_eq!(client.get_cache_items(&cache).unwrap().hash, resp.hash);
+
+    client.delete_cache(&cache).unwrap();
+}
+
+#[test]
+fn get_counter_cache_hash() {
+    let Some((_driver, client)) = connect() else { return };
+    let cache = unique("rs-it-counter-hash");
+    client.create_counter_cache(&cache).unwrap();
+    client.put_counter(&cache, "hits", 3).unwrap();
+    client.put_counter(&cache, "misses", 7).unwrap();
+
+    let resp = client.get_counter_cache_hash(&cache).unwrap();
+    assert_eq!(resp.cache_id, cache);
+    assert_eq!(resp.operation_status, "SUCCESS");
+    assert_ne!(resp.hash, 0, "hash should be non-zero for a populated counter cache");
+
+    client.delete_counter_cache(&cache).unwrap();
+}
+
+#[test]
 fn get_stats() {
     let Some((_driver, client)) = connect() else { return };
     let cache = unique("rs-it-stats");

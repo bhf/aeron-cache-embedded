@@ -6,6 +6,7 @@ public class GetCountersResponse {
     private String cacheId;
     private String operationStatus;
     private List<CounterItem> items;
+    private long hash;
 
     public GetCountersResponse() {}
 
@@ -17,4 +18,7 @@ public class GetCountersResponse {
 
     public List<CounterItem> getItems() { return items; }
     public void setItems(List<CounterItem> items) { this.items = items; }
+
+    public long getHash() { return hash; }
+    public void setHash(long hash) { this.hash = hash; }
 }

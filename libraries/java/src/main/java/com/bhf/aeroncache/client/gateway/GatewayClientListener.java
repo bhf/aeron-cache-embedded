@@ -24,9 +24,10 @@ public interface GatewayClientListener {
     /**
      * A batch of entries streamed in response to a getEntries command. Entries arrive in one or more
      * batches; the final batch carries {@code endOfBatch=true}. Accumulate across invocations with the
-     * same {@code correlationId} until an end-of-batch frame.
+     * same {@code correlationId} until an end-of-batch frame. {@code hash} carries the cache's content
+     * hash: the running hash on earlier batches, the full hash on the final (end-of-batch) frame.
      */
-    void onEntries(String correlationId, OperationStatus status, String cacheId, Map<String, String> items, boolean endOfBatch);
+    void onEntries(String correlationId, OperationStatus status, String cacheId, Map<String, String> items, boolean endOfBatch, long hash);
 
     /**
      * A batch of cache stats streamed in response to a getStats command.
@@ -67,5 +68,13 @@ public interface GatewayClientListener {
      * implementations that do not issue bulk requests are unaffected.
      */
     default void onBulkResponse(String correlationId, List<CacheOperationResponse> operations, boolean endOfBatch) {
+    }
+
+    /**
+     * The content hash of a cache (or counter cache), in response to a getCacheHash command. A single
+     * frame correlated via {@code correlationId}. Default no-op so implementations that do not issue
+     * getCacheHash requests are unaffected.
+     */
+    default void onHash(String correlationId, OperationStatus status, String cacheId, long hash) {
     }
 }

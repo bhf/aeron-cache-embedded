@@ -20,6 +20,7 @@ import {
     ClearCacheResponse,
     GetCacheResponse,
     GetCountersResponse,
+    GetCacheHashResponse,
     CacheItem,
     CounterItem,
     CounterResponse,
@@ -58,6 +59,7 @@ export type WsOp =
     | 'REMOVE_CACHE_ENTRY'
     | 'CANCEL_CACHE_ITEM_REMOVAL'
     | 'GET_CACHE_ENTRIES'
+    | 'GET_CACHE_HASH'
     | 'GET_CACHE_STATS'
     | 'GET_TIMERS'
     | 'CREATE_COUNTER_CACHE'
@@ -68,6 +70,7 @@ export type WsOp =
     | 'REMOVE_COUNTER_ENTRY'
     | 'CANCEL_COUNTER_ITEM_REMOVAL'
     | 'GET_COUNTER_ENTRIES'
+    | 'GET_COUNTER_HASH'
     | 'GET_COUNTER_STATS'
     | 'INCREMENT_COUNTER_ENTRY'
     | 'DECREMENT_COUNTER_ENTRY'
@@ -107,6 +110,9 @@ interface BatchAcc {
     timers: any[];
     cacheId: string | null;
     status: string | null;
+    // Content hash of the cache: the running hash on earlier entries batches, the full hash on the
+    // final batch (mirrors the server's BidiEntries.hash). Only meaningful for entries batches.
+    hash: number;
     resolve: (acc: BatchAcc) => void;
     reject: (err: any) => void;
     timer: any;
@@ -257,12 +263,26 @@ export class AeronBidiClient {
                 }
                 break;
             }
+            case 'hash': {
+                // A content-hash reply is a single frame (not a batch), correlated like a command
+                // response, so it resolves the pending command registered by getCacheHash.
+                const p = this.pending.get(cid);
+                if (p) {
+                    this.pending.delete(cid);
+                    clearTimeout(p.timer);
+                    p.resolve(msg);
+                }
+                break;
+            }
             case 'entries': {
                 const acc = this.entries.get(cid);
                 if (acc) {
                     Object.assign(acc.items, msg.items || {});
                     acc.cacheId = msg.cacheId;
                     acc.status = msg.status;
+                    if (typeof msg.hash === 'number') {
+                        acc.hash = msg.hash;
+                    }
                     if (msg.endOfBatch) {
                         this.entries.delete(cid);
                         clearTimeout(acc.timer);
@@ -505,7 +525,7 @@ export class AeronBidiClient {
                 map.delete(cid);
                 reject(new Error(`bidi command ${op} timed out`));
             }, this.requestTimeout);
-            const acc: BatchAcc = { items: {}, stats: [], timers: [], cacheId, status: null, resolve, reject, timer };
+            const acc: BatchAcc = { items: {}, stats: [], timers: [], cacheId, status: null, hash: 0, resolve, reject, timer };
             map.set(cid, acc);
         });
         await this.send({ type: 'command', correlationId: cid, op, cacheId, key: null, value: null, ttl: 0, counterValue: 0 });
@@ -575,7 +595,17 @@ export class AeronBidiClient {
     async getCacheItems(cacheId: string): Promise<GetCacheResponse> {
         const acc = await this.batched('GET_CACHE_ENTRIES', cacheId, 'entries');
         const items: CacheItem[] = Object.entries(acc.items).map(([key, value]) => ({ key, value: String(value) }));
-        return { cacheId: acc.cacheId ?? cacheId, operationStatus: acc.status ?? '', items };
+        return { cacheId: acc.cacheId ?? cacheId, operationStatus: acc.status ?? '', items, hash: acc.hash };
+    }
+
+    /**
+     * Get the content hash of a cache. The server replies with a single `hash` frame carrying the
+     * cache's content hash, recomputed only when stale (mirrors the HTTP getCacheHash endpoint and
+     * the gateway GatewayHash message).
+     */
+    async getCacheHash(cacheId: string): Promise<GetCacheHashResponse> {
+        const r = await this.command('GET_CACHE_HASH', cacheId);
+        return { cacheId: r.cacheId ?? cacheId, operationStatus: r.status ?? '', hash: r.hash ?? 0 };
     }
 
     async getStats(): Promise<StatEntry[]> {
@@ -696,7 +726,16 @@ export class AeronBidiClient {
     async getCounterItems(cacheId: string): Promise<GetCountersResponse> {
         const acc = await this.batched('GET_COUNTER_ENTRIES', cacheId, 'entries');
         const items: CounterItem[] = Object.entries(acc.items).map(([key, value]) => ({ key, value: Number(value) }));
-        return { cacheId: acc.cacheId ?? cacheId, operationStatus: acc.status ?? '', items };
+        return { cacheId: acc.cacheId ?? cacheId, operationStatus: acc.status ?? '', items, hash: acc.hash };
+    }
+
+    /**
+     * Get the content hash of a counter cache. The server replies with a single `hash` frame
+     * (mirrors the HTTP getCounterCacheHash endpoint and the gateway GatewayHash message).
+     */
+    async getCounterCacheHash(cacheId: string): Promise<GetCacheHashResponse> {
+        const r = await this.command('GET_COUNTER_HASH', cacheId);
+        return { cacheId: r.cacheId ?? cacheId, operationStatus: r.status ?? '', hash: r.hash ?? 0 };
     }
 
     async getCounterStats(): Promise<StatEntry[]> {

@@ -12,14 +12,14 @@ use crate::gateway_messages::message_header_codec;
 use crate::gateway_messages::{
     boolean_type, bulk_operation_type, gateway_bulk_request_codec, gateway_bulk_response_codec,
     gateway_command_codec, gateway_command_response_codec, gateway_entries_codec,
-    gateway_error_codec, gateway_stats_codec, gateway_stream_update_codec, gateway_subscribe_ack_codec,
-    gateway_subscribe_codec, gateway_timers_codec, gateway_unsubscribe_codec, operation_status,
-    subscription_mode, update_event_type, ReadBuf, WriteBuf,
+    gateway_error_codec, gateway_hash_codec, gateway_stats_codec, gateway_stream_update_codec,
+    gateway_subscribe_ack_codec, gateway_subscribe_codec, gateway_timers_codec,
+    gateway_unsubscribe_codec, operation_status, subscription_mode, update_event_type, ReadBuf, WriteBuf,
 };
 use crate::{
     BulkCacheOpsRequest, BulkCacheOpsResponse, CacheDetails, CacheItem, CacheOperationResponse,
     CacheUpdateEvent, CounterResponse, CounterUpdateEvent, CreateResponse, DeleteCacheResponse,
-    DeleteItemResponse, GetCacheResponse, GetItemResponse, PutItemResponse,
+    DeleteItemResponse, GetCacheHashResponse, GetCacheResponse, GetItemResponse, PutItemResponse,
 };
 use rusteron_client::*;
 use std::collections::HashMap;
@@ -125,6 +125,7 @@ mod msg {
     pub const PATCH_CACHE_ENTRY: u16 = 12;
     pub const CANCEL_CACHE_ITEM_REMOVAL: u16 = 13;
     pub const GET_TIMERS: u16 = 14;
+    pub const GET_CACHE_HASH: u16 = 15;
 
     pub const CREATE_COUNTER_CACHE: u16 = 101;
     pub const ADD_COUNTER_ENTRY: u16 = 102;
@@ -136,6 +137,7 @@ mod msg {
     pub const DECREMENT_COUNTER_ENTRY: u16 = 112;
     pub const SET_COUNTER_ENTRY: u16 = 113;
     pub const CANCEL_COUNTER_ITEM_REMOVAL: u16 = 114;
+    pub const GET_COUNTER_HASH: u16 = 115;
 }
 
 // ------------------------------------------------------------------ public types
@@ -180,6 +182,8 @@ struct EntriesReq {
     items: Vec<CacheItem>,
     cache_id: String,
     status: String,
+    /// Content hash of the cache: the running hash on earlier batches, the full hash on the final batch.
+    hash: i64,
 }
 
 struct StatsReq {
@@ -202,6 +206,8 @@ struct BulkReq {
 struct Shared {
     pending_cmd: Mutex<HashMap<String, Sender<CmdOutcome>>>,
     pending_entries: Mutex<HashMap<String, EntriesReq>>,
+    /// Pending getCacheHash requests, completed by a single `GatewayHash` frame.
+    pending_hash: Mutex<HashMap<String, Sender<Result<GetCacheHashResponse, String>>>>,
     pending_stats: Mutex<HashMap<String, StatsReq>>,
     /// Pending getTimers requests, accumulating across `GatewayTimers` batches.
     pending_timers: Mutex<HashMap<String, TimersReq>>,
@@ -222,6 +228,7 @@ impl Shared {
         Shared {
             pending_cmd: Mutex::new(HashMap::new()),
             pending_entries: Mutex::new(HashMap::new()),
+            pending_hash: Mutex::new(HashMap::new()),
             pending_stats: Mutex::new(HashMap::new()),
             pending_timers: Mutex::new(HashMap::new()),
             pending_bulk: Mutex::new(HashMap::new()),
@@ -241,6 +248,9 @@ impl Shared {
         }
         for (_, req) in self.pending_entries.lock().unwrap().drain() {
             let _ = req.sender.send(Err(msg.to_string()));
+        }
+        for (_, tx) in self.pending_hash.lock().unwrap().drain() {
+            let _ = tx.send(Err(msg.to_string()));
         }
         for (_, req) in self.pending_stats.lock().unwrap().drain() {
             let _ = req.sender.send(Err(msg.to_string()));
@@ -512,7 +522,7 @@ impl AeronGatewayClient {
         let (tx, rx) = channel();
         self.shared.pending_entries.lock().unwrap().insert(
             cid.clone(),
-            EntriesReq { sender: tx, items: Vec::new(), cache_id: String::new(), status: String::new() },
+            EntriesReq { sender: tx, items: Vec::new(), cache_id: String::new(), status: String::new(), hash: 0 },
         );
         let frame = encode_command(msg::GET_CACHE_ENTRIES, 0, 0, &cid, cache_id, "", "");
         offer_frame(&self.publication, &frame, self.request_timeout)?;
@@ -520,6 +530,32 @@ impl AeronGatewayClient {
             Ok(Ok(resp)) => Ok(resp),
             Ok(Err(e)) => { self.shared.pending_entries.lock().unwrap().remove(&cid); Err(e.into()) }
             Err(_) => { self.shared.pending_entries.lock().unwrap().remove(&cid); Err("gateway request timed out".into()) }
+        }
+    }
+
+    /// Content hash of a cache. The gateway replies with a single `GatewayHash` frame carrying the
+    /// cache's content hash, recomputed only when stale (mirrors the HTTP `get_cache_hash` endpoint
+    /// and the bidi hash frame).
+    pub fn get_cache_hash(&self, cache_id: &str) -> Result<GetCacheHashResponse, Box<dyn Error>> {
+        self.cache_hash(msg::GET_CACHE_HASH, cache_id)
+    }
+
+    /// Content hash of a counter cache (mirrors the HTTP `get_counter_cache_hash` endpoint and the
+    /// bidi hash frame).
+    pub fn get_counter_cache_hash(&self, cache_id: &str) -> Result<GetCacheHashResponse, Box<dyn Error>> {
+        self.cache_hash(msg::GET_COUNTER_HASH, cache_id)
+    }
+
+    fn cache_hash(&self, op: u16, cache_id: &str) -> Result<GetCacheHashResponse, Box<dyn Error>> {
+        let cid = new_correlation_id();
+        let (tx, rx) = channel();
+        self.shared.pending_hash.lock().unwrap().insert(cid.clone(), tx);
+        let frame = encode_command(op, 0, 0, &cid, cache_id, "", "");
+        offer_frame(&self.publication, &frame, self.request_timeout)?;
+        match rx.recv_timeout(self.request_timeout) {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(e)) => { self.shared.pending_hash.lock().unwrap().remove(&cid); Err(e.into()) }
+            Err(_) => { self.shared.pending_hash.lock().unwrap().remove(&cid); Err("gateway request timed out".into()) }
         }
     }
 
@@ -1120,6 +1156,8 @@ fn dispatch(data: &[u8], shared: &Shared) {
                 let _ = tx.send(Err(err.clone()));
             } else if let Some(req) = shared.pending_entries.lock().unwrap().remove(&correlation_id) {
                 let _ = req.sender.send(Err(err.clone()));
+            } else if let Some(tx) = shared.pending_hash.lock().unwrap().remove(&correlation_id) {
+                let _ = tx.send(Err(err.clone()));
             } else if let Some(req) = shared.pending_stats.lock().unwrap().remove(&correlation_id) {
                 let _ = req.sender.send(Err(err.clone()));
             } else if let Some(req) = shared.pending_timers.lock().unwrap().remove(&correlation_id) {
@@ -1139,6 +1177,9 @@ fn dispatch(data: &[u8], shared: &Shared) {
         }
         gateway_entries_codec::SBE_TEMPLATE_ID => {
             decode_entries(header, shared);
+        }
+        gateway_hash_codec::SBE_TEMPLATE_ID => {
+            decode_hash(header, shared);
         }
         gateway_stats_codec::SBE_TEMPLATE_ID => {
             decode_stats(header, shared);
@@ -1241,6 +1282,8 @@ fn decode_entries(header: message_header_codec::decoder::MessageHeaderDecoder<Re
     let dec = gateway_entries_codec::decoder::GatewayEntriesDecoder::default().header(header);
     let status = status_name(dec.status());
     let end_of_batch = matches!(dec.end_of_batch(), boolean_type::BooleanType::T);
+    // Read the fixed-length hash before consuming the decoder for the var-length items group.
+    let hash = dec.hash();
 
     let mut batch: Vec<CacheItem> = Vec::new();
     let mut items = dec.items_decoder();
@@ -1258,14 +1301,33 @@ fn decode_entries(header: message_header_codec::decoder::MessageHeaderDecoder<Re
         req.items.extend(batch);
         req.cache_id = cache_id;
         req.status = status;
+        req.hash = hash;
         if end_of_batch {
             let req = map.remove(&correlation_id).unwrap();
             let _ = req.sender.send(Ok(GetCacheResponse {
                 cache_id: req.cache_id,
                 operation_status: req.status,
                 items: req.items,
+                hash: req.hash,
             }));
         }
+    }
+}
+
+fn decode_hash(header: message_header_codec::decoder::MessageHeaderDecoder<ReadBuf>, shared: &Shared) {
+    let mut dec = gateway_hash_codec::decoder::GatewayHashDecoder::default().header(header);
+    let status = status_name(dec.status());
+    // Read the fixed-length hash before the var-length correlationId/cacheId (SBE field order).
+    let hash = dec.hash();
+    let correlation_id = read_str(dec.correlation_id_decoder(), |c| dec.correlation_id_slice(c));
+    let cache_id = read_str(dec.cache_id_decoder(), |c| dec.cache_id_slice(c));
+
+    if let Some(tx) = shared.pending_hash.lock().unwrap().remove(&correlation_id) {
+        let _ = tx.send(Ok(GetCacheHashResponse {
+            cache_id,
+            operation_status: status,
+            hash,
+        }));
     }
 }
 

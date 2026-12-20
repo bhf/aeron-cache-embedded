@@ -3,7 +3,7 @@ use crate::gateway_messages::*;
 pub use decoder::GatewayEntriesDecoder;
 pub use encoder::GatewayEntriesEncoder;
 
-pub const SBE_BLOCK_LENGTH: u16 = 2;
+pub const SBE_BLOCK_LENGTH: u16 = 10;
 pub const SBE_TEMPLATE_ID: u16 = 13;
 pub const SBE_SCHEMA_ID: u16 = 7;
 pub const SBE_SCHEMA_VERSION: u16 = 0;
@@ -76,6 +76,21 @@ pub mod encoder {
         pub fn end_of_batch(&mut self, value: boolean_type::BooleanType) {
             let offset = self.offset + 1;
             self.get_buf_mut().put_u8_at(offset, value as u8)
+        }
+
+        /// primitive field 'hash'
+        /// - min value: -9223372036854775807
+        /// - max value: 9223372036854775807
+        /// - null value: -9223372036854775808
+        /// - characterEncoding: null
+        /// - semanticType: null
+        /// - encodedOffset: 2
+        /// - encodedLength: 8
+        /// - version: 0
+        #[inline]
+        pub fn hash(&mut self, value: i64) {
+            let offset = self.offset + 2;
+            self.get_buf_mut().put_i64_at(offset, value);
         }
 
         /// GROUP ENCODER (id=30)
@@ -296,6 +311,12 @@ pub mod decoder {
             self.get_buf().get_u8_at(self.offset + 1).into()
         }
 
+        /// primitive field - 'REQUIRED'
+        #[inline]
+        pub fn hash(&self) -> i64 {
+            self.get_buf().get_i64_at(self.offset + 2)
+        }
+
         /// GROUP DECODER (id=30)
         #[inline]
         pub fn items_decoder(self) -> ItemsDecoder<Self> {
@@ -386,7 +407,7 @@ pub mod decoder {
             self
         }
 
-        /// group token - Token{signal=BEGIN_GROUP, name='items', referencedName='null', description='null', packageName='null', id=30, version=0, deprecated=0, encodedLength=0, offset=2, componentTokenCount=18, encoding=Encoding{presence=REQUIRED, primitiveType=null, byteOrder=LITTLE_ENDIAN, minValue=null, maxValue=null, nullValue=null, constValue=null, characterEncoding='null', epoch='null', timeUnit=null, semanticType='null'}}
+        /// group token - Token{signal=BEGIN_GROUP, name='items', referencedName='null', description='null', packageName='null', id=30, version=0, deprecated=0, encodedLength=0, offset=10, componentTokenCount=18, encoding=Encoding{presence=REQUIRED, primitiveType=null, byteOrder=LITTLE_ENDIAN, minValue=null, maxValue=null, nullValue=null, constValue=null, characterEncoding='null', epoch='null', timeUnit=null, semanticType='null'}}
         #[inline]
         pub fn parent(&mut self) -> SbeResult<P> {
             self.parent.take().ok_or(SbeErr::ParentNotSet)

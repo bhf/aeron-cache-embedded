@@ -85,6 +85,44 @@ const rid = () => Math.random().toString(36).substring(2, 10);
         await client.deleteCache(cacheId);
     });
 
+    it('getCacheHash returns the content hash, matching the getCacheItems hash', async () => {
+        const cacheId = `bidi-hash-${rid()}`;
+        await client.createCache(cacheId);
+        await client.putItem(cacheId, 'k1', 'v1');
+        await client.putItem(cacheId, 'k2', 'v2');
+
+        const hashResp = await client.getCacheHash(cacheId);
+        expect(hashResp.cacheId).toBe(cacheId);
+        expect(hashResp.operationStatus).toBe('SUCCESS');
+        expect(typeof hashResp.hash).toBe('number');
+        expect(hashResp.hash).not.toBe(0);
+
+        // The hash carried on the getCacheItems stream must agree with the standalone hash.
+        const items = await client.getCacheItems(cacheId);
+        expect(items.hash).toBe(hashResp.hash);
+
+        await client.deleteCache(cacheId);
+    });
+
+    it('getCounterCacheHash returns the content hash, matching the getCounterItems hash', async () => {
+        const cacheId = `bidi-counter-hash-${rid()}`;
+        await client.createCounterCache(cacheId);
+        await client.putCounter(cacheId, 'hits', 3);
+        await client.putCounter(cacheId, 'misses', 7);
+
+        const hashResp = await client.getCounterCacheHash(cacheId);
+        expect(hashResp.cacheId).toBe(cacheId);
+        expect(hashResp.operationStatus).toBe('SUCCESS');
+        expect(typeof hashResp.hash).toBe('number');
+        expect(hashResp.hash).not.toBe(0);
+
+        const items = await client.getCounterItems(cacheId);
+        expect(items.hash).toBe(hashResp.hash);
+
+        await client.clearCounterCache(cacheId);
+        await client.deleteCounterCache(cacheId);
+    });
+
     it('getCounterCaches lists the counter cache derived from stats', async () => {
         const cacheId = `bidi-counter-caches-${rid()}`;
         await client.createCounterCache(cacheId);

@@ -6,6 +6,7 @@ public class GetCacheResponse {
     private String cacheId;
     private String operationStatus;
     private List<CacheItem> items;
+    private long hash;
 
     public GetCacheResponse() {}
 
@@ -17,4 +18,7 @@ public class GetCacheResponse {
 
     public List<CacheItem> getItems() { return items; }
     public void setItems(List<CacheItem> items) { this.items = items; }
+
+    public long getHash() { return hash; }
+    public void setHash(long hash) { this.hash = hash; }
 }
