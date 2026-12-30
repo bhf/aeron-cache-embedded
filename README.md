@@ -27,6 +27,7 @@ The same high-level API is offered over multiple transports:
 - [Installation](#installation)
 - [Example Usage](#example-usage)
 - [Near Cache](#near-cache)
+- [Reconnection](#reconnection)
 - [Running Samples](#running-samples)
 - [Main Client Methods By Language](#main-client-methods-by-language)
 - [Features](#features)
@@ -205,6 +206,34 @@ The only near-specific surface is management — listing the warm caches and sto
 These management operations are not currently surfaced as dedicated client methods; call them directly (a plain `GET`/`DELETE`) when you need them.
 
 [Back to top](#aeron-cache-embedded-clients)
+
+## Reconnection
+
+Every streaming subscription, on every transport, survives a dropped connection: it is re-established in the
+background with capped, jittered backoff, using the original hydration, key filters and mode. No command needs to
+be sent to trigger it.
+
+Changes made while disconnected are not streamed, so a reconnect is a gap in the update stream. To handle it:
+
+- **Connection status.** Subscriptions take an optional status callback: `Connected` on every connect,
+  `Disconnected` on an involuntary drop. A `Connected` after a `Disconnected` marks a gap.
+- **Snapshot flag.** Each update event has a `snapshot` flag (`isSnapshot()` in Java), true for hydration entries
+  (existing contents being replayed) and false for live changes.
+
+With hydration on, the `snapshot` entries that follow a reconnect are the complete current contents, so a key
+missing from them was deleted during the gap. There is no end-of-snapshot marker.
+
+| | Status callback |
+|---|---|
+| Java | `Consumer<ConnectionState>` as the last argument to `subscribe`, `subscribeCacheUpdates`, ... |
+| Python | `on_status_change=` |
+| Rust | `subscribe_observed` / `subscribe_cache_updates_observed`, ... |
+| TypeScript | `onStatusChange` (argument; option on the bidi client) |
+
+**Embedded caches do this for you.** With hydration on, they keep serving their old contents through an outage, then
+drop the keys that the new snapshot does not contain once it has finished: at the next live update, or after two
+seconds without a snapshot entry. With hydration off there is nothing to repair from, so they are **cleared** on a
+reconnect rather than serve values that may have changed. Use hydration if you need the contents to survive.
 
 ## Running Samples
 
