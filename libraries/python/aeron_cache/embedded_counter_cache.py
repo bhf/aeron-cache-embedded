@@ -1,4 +1,5 @@
 
+from ._reconnect import SnapshotResync, invoke
 from .models import (
     PutItemResponse,
     DeleteItemResponse,
@@ -12,6 +13,7 @@ class EmbeddedCounterCache:
         self.client = client
         self.cache_id = cache_id
         self.cache = {}
+        self._resync = SnapshotResync(self.cache)
 
     def get(self, key):
         return self.cache.get(key)
@@ -64,23 +66,22 @@ class EmbeddedCounterCache:
     async def clear_async(self) -> DeleteCacheResponse:
         return await self.client.delete_counter_cache_async(self.cache_id)
 
-    async def subscribe(self, callback, hydrate: bool = False):
+    async def subscribe(self, callback, hydrate: bool = False, keys=None, on_status_change=None):
         async def wrapped_callback(event: CounterUpdateEvent):
             self._update_cache(event)
-            if callback:
-                import asyncio
-                if asyncio.iscoroutinefunction(callback):
-                    await callback(event)
-                else:
-                    callback(event)
-        return await self.client.subscribe_counter(self.cache_id, wrapped_callback, hydrate=hydrate)
+            await invoke(callback, event)
+        return await self.client.subscribe_counter(
+            self.cache_id, wrapped_callback, hydrate=hydrate, keys=keys,
+            on_status_change=self._resync.status_callback(hydrate, on_status_change))
 
     def _update_cache(self, event: CounterUpdateEvent):
+        self._resync.before_update(event.snapshot)
         event_type = event.eventType
         if event_type == 'ADD_ITEM':
             # `is not None` so that a counter value of 0 is stored, not skipped.
             if event.itemKey is not None and event.itemValue is not None:
                 self.cache[event.itemKey] = event.itemValue
+                self._resync.confirm(event.itemKey)
         elif event_type == 'REMOVE_ITEM':
             if event.itemKey is not None:
                 self.cache.pop(event.itemKey, None)
