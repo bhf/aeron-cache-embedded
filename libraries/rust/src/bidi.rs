@@ -21,6 +21,8 @@ use crate::{
     CreateResponse, DeleteCacheResponse, DeleteItemResponse, GetCacheHashResponse, GetCacheResponse,
     GetCountersResponse, GetItemResponse, PatchItemResponse, PutItemResponse, TimerInfo,
 };
+use crate::backoff::FullJitterBackoff;
+use crate::transport::{set_ws_read_timeout, sleep_unless_stopped, ConnectionState, StateHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -48,6 +50,9 @@ const READ_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 /// settle removed it entirely across repeated runs, and this margin is well above that while costing
 /// nothing outside reconnect.
 const RESUBSCRIBE_SETTLE: Duration = Duration::from_millis(250);
+/// How often the reader, while disconnected with nothing subscribed, checks for a reconnect made by a
+/// command.
+const IDLE_POLL: Duration = Duration::from_millis(10);
 
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 
@@ -79,6 +84,7 @@ struct CacheSub {
     send_snapshot: bool,
     key: Option<String>,
     mode: Option<String>,
+    on_state: StateHandler,
 }
 
 struct CounterSub {
@@ -87,6 +93,7 @@ struct CounterSub {
     // Subscribe parameters, retained so the subscription can be replayed on reconnect.
     send_snapshot: bool,
     key: Option<String>,
+    on_state: StateHandler,
 }
 
 /// Data delivered to a waiting batched-entries request once `endOfBatch` arrives.
@@ -173,6 +180,56 @@ impl Shared {
         }
         self.pending_sub_ack.lock().unwrap().clear();
     }
+
+    /// Report a connection change to every active subscription.
+    fn notify_state(&self, state: ConnectionState) {
+        // Collected first so that no lock is held while calling out.
+        let mut handlers: Vec<StateHandler> = Vec::new();
+        handlers.extend(self.cache_listeners.lock().unwrap().values().flatten().map(|s| s.on_state.clone()));
+        handlers.extend(self.counter_listeners.lock().unwrap().values().flatten().map(|s| s.on_state.clone()));
+        for handler in handlers {
+            handler(state);
+        }
+    }
+
+    fn has_subscriptions(&self) -> bool {
+        !self.cache_listeners.lock().unwrap().is_empty() || !self.counter_listeners.lock().unwrap().is_empty()
+    }
+
+    /// Remove a subscription's local listener, so it gets no more updates and is not replayed.
+    fn remove_listener(&self, counters: bool, cache_id: &str, correlation_id: &str) {
+        fn remove<S>(map: &Mutex<HashMap<String, Vec<S>>>, cache_id: &str, matches: impl Fn(&S) -> bool) {
+            let mut map = map.lock().unwrap();
+            if let Some(list) = map.get_mut(cache_id) {
+                list.retain(|s| !matches(s));
+                if list.is_empty() {
+                    map.remove(cache_id);
+                }
+            }
+        }
+        if counters {
+            remove(&self.counter_listeners, cache_id, |s| s.cid == correlation_id);
+        } else {
+            remove(&self.cache_listeners, cache_id, |s| s.cid == correlation_id);
+        }
+    }
+
+    /// A subscribe frame for every tracked subscription, reusing each one's original correlationId and
+    /// parameters.
+    fn subscribe_frames(&self) -> Vec<Value> {
+        let mut frames = Vec::new();
+        for (cache_id, subs) in self.cache_listeners.lock().unwrap().iter() {
+            for s in subs {
+                frames.push(subscribe_frame(&s.cid, cache_id, false, s.send_snapshot, s.key.as_deref(), s.mode.as_deref()));
+            }
+        }
+        for (cache_id, subs) in self.counter_listeners.lock().unwrap().iter() {
+            for s in subs {
+                frames.push(subscribe_frame(&s.cid, cache_id, true, s.send_snapshot, s.key.as_deref(), None));
+            }
+        }
+        frames
+    }
 }
 
 /// A handle to an active bidi subscription. Dropping it (or calling [`BidiSubscription::close`])
@@ -197,24 +254,7 @@ impl BidiSubscription {
             return Ok(());
         }
         self.closed = true;
-        // Remove the local listener for this subscription's correlation id.
-        if self.counters {
-            let mut map = self.shared.counter_listeners.lock().unwrap();
-            if let Some(list) = map.get_mut(&self.cache_id) {
-                list.retain(|s| s.cid != self.correlation_id);
-                if list.is_empty() {
-                    map.remove(&self.cache_id);
-                }
-            }
-        } else {
-            let mut map = self.shared.cache_listeners.lock().unwrap();
-            if let Some(list) = map.get_mut(&self.cache_id) {
-                list.retain(|s| s.cid != self.correlation_id);
-                if list.is_empty() {
-                    map.remove(&self.cache_id);
-                }
-            }
-        }
+        self.shared.remove_listener(self.counters, &self.cache_id, &self.correlation_id);
         // Best-effort unsubscribe on the server.
         let frame = json!({
             "type": "unsubscribe",
@@ -232,20 +272,83 @@ impl Drop for BidiSubscription {
     }
 }
 
-/// High-level client for the Aeron Cache bidirectional WebSocket transport.
-pub struct AeronBidiClient {
+/// The connection, shared by the client and its reader thread, either of which may re-establish it.
+struct Link {
     ws: Arc<Mutex<Ws>>,
     shared: Arc<Shared>,
-    request_timeout: Duration,
-    running: Arc<AtomicBool>,
-    /// Whether the socket is believed connected. Cleared by the reader thread when the connection
-    /// drops; the next send reconnects (see [`AeronBidiClient::ensure_connected`]).
-    connected: Arc<AtomicBool>,
+    running: AtomicBool,
+    /// Whether the socket is believed connected, with every subscription replayed onto it.
+    connected: AtomicBool,
     /// Endpoint URL, retained so a dropped connection can be re-established.
-    endpoint: String,
-    /// Serializes reconnection so only one thread rebuilds the socket at a time.
+    endpoint: Url,
+    /// Serializes connection changes, so that only one thread rebuilds the socket at a time and
+    /// subscriptions see `Disconnected` and `Connected` in order.
     reconnect_lock: Mutex<()>,
-    reader_thread: Mutex<Option<JoinHandle<()>>>,
+    /// Set while the reader may be blocked dialling, when dropping the client must not wait for it.
+    reader_dialling: AtomicBool,
+}
+
+impl Link {
+    fn stopped(&self) -> bool {
+        !self.running.load(Ordering::SeqCst)
+    }
+
+    /// Re-establish the connection if it has dropped, and replay active subscriptions onto it.
+    fn ensure_connected(&self) -> Result<(), Box<dyn Error>> {
+        if self.connected.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.reconnect_lock.lock().unwrap();
+        if self.connected.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let socket = dial(&self.endpoint)?;
+        if self.stopped() {
+            return Err("AeronBidiClient closed".into());
+        }
+        *self.ws.lock().unwrap() = socket;
+        self.shared.notify_state(ConnectionState::Connected);
+        if let Err(e) = self.replay_subscriptions() {
+            self.shared.notify_state(ConnectionState::Disconnected);
+            return Err(e);
+        }
+        // Last, so that nothing is read from or sent on the new socket until the replay is done.
+        self.connected.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn replay_subscriptions(&self) -> Result<(), Box<dyn Error>> {
+        // Let the server reap the dropped connection's subscriptions before replaying, otherwise its
+        // late teardown clobbers the fresh registration (see RESUBSCRIBE_SETTLE). Only pay the pause
+        // when there is actually something to replay.
+        if self.shared.has_subscriptions() {
+            sleep_unless_stopped(RESUBSCRIBE_SETTLE, || self.stopped());
+            for frame in self.shared.subscribe_frames() {
+                send_frame(&self.ws, &frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn on_dropped(&self) {
+        let _guard = self.reconnect_lock.lock().unwrap();
+        self.shared.fail_all("bidi connection closed");
+        if !self.stopped() {
+            self.shared.notify_state(ConnectionState::Disconnected);
+        }
+        self.connected.store(false, Ordering::Release);
+    }
+}
+
+/// High-level client for the Aeron Cache bidirectional WebSocket transport.
+///
+/// A dropped connection is re-established in the background while anything is subscribed, and otherwise
+/// by the next command; either way active subscriptions are replayed onto it.
+pub struct AeronBidiClient {
+    link: Arc<Link>,
+    shared: Arc<Shared>,
+    request_timeout: Duration,
+    reader_thread: Option<JoinHandle<()>>,
 }
 
 impl AeronBidiClient {
@@ -256,111 +359,27 @@ impl AeronBidiClient {
 
     /// Connect with an explicit per-request timeout.
     pub fn connect_with_timeout(ws_url: &str, request_timeout: Duration) -> Result<Self, Box<dyn Error>> {
-        let endpoint = format!("{}/api/ws/v1/bidi", ws_url.trim_end_matches('/'));
-        let (mut socket, _resp) = connect(Url::parse(&endpoint)?)?;
-
-        // Give the reader a bounded blocking read so it periodically releases the socket lock for
-        // writers (single WebSocket does both read and write in tungstenite).
-        set_read_timeout(&mut socket, Some(READ_POLL_TIMEOUT));
-
-        let ws = Arc::new(Mutex::new(socket));
+        let endpoint = Url::parse(&format!("{}/api/ws/v1/bidi", ws_url.trim_end_matches('/')))?;
+        let socket = dial(&endpoint)?;
         let shared = Arc::new(Shared::new());
-        let running = Arc::new(AtomicBool::new(true));
-        let connected = Arc::new(AtomicBool::new(true));
-
-        let reader_thread = {
-            let ws = ws.clone();
-            let shared = shared.clone();
-            let running = running.clone();
-            let connected = connected.clone();
-            std::thread::spawn(move || read_loop(ws, shared, running, connected))
-        };
-
-        Ok(AeronBidiClient {
-            ws,
-            shared,
-            request_timeout,
-            running,
-            connected,
+        let link = Arc::new(Link {
+            ws: Arc::new(Mutex::new(socket)),
+            shared: shared.clone(),
+            running: AtomicBool::new(true),
+            connected: AtomicBool::new(true),
             endpoint,
             reconnect_lock: Mutex::new(()),
-            reader_thread: Mutex::new(Some(reader_thread)),
-        })
-    }
-
-    /// Re-establish the connection if the reader thread has observed a drop. Serialized by
-    /// [`AeronBidiClient::reconnect_lock`]; rebuilds the socket in place, restarts the reader, and
-    /// replays active subscriptions so streaming resumes.
-    fn ensure_connected(&self) -> Result<(), Box<dyn Error>> {
-        if self.connected.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _guard = self.reconnect_lock.lock().unwrap();
-        if self.connected.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        // The reader set `connected = false` immediately before exiting, so joining it cannot hang.
-        if let Some(handle) = self.reader_thread.lock().unwrap().take() {
-            let _ = handle.join();
-        }
-        let (mut socket, _resp) = connect(Url::parse(&self.endpoint)?)?;
-        set_read_timeout(&mut socket, Some(READ_POLL_TIMEOUT));
-        *self.ws.lock().unwrap() = socket;
-        self.connected.store(true, Ordering::Release);
-
-        let reader_thread = {
-            let ws = self.ws.clone();
-            let shared = self.shared.clone();
-            let running = self.running.clone();
-            let connected = self.connected.clone();
-            std::thread::spawn(move || read_loop(ws, shared, running, connected))
-        };
-        *self.reader_thread.lock().unwrap() = Some(reader_thread);
-
-        // Let the server reap the dropped connection's subscriptions before replaying, otherwise its
-        // late teardown clobbers the fresh registration (see RESUBSCRIBE_SETTLE). Only pay the pause
-        // when there is actually something to replay.
-        let has_subs = !self.shared.cache_listeners.lock().unwrap().is_empty()
-            || !self.shared.counter_listeners.lock().unwrap().is_empty();
-        if has_subs {
-            std::thread::sleep(RESUBSCRIBE_SETTLE);
-            self.resubscribe_all();
-        }
-        Ok(())
+            reader_dialling: AtomicBool::new(false),
+        });
+        let reader_link = link.clone();
+        let reader_thread = std::thread::spawn(move || read_loop(&reader_link));
+        Ok(AeronBidiClient { link, shared, request_timeout, reader_thread: Some(reader_thread) })
     }
 
     /// Reconnect if needed, then write `frame` to the socket.
     fn send(&self, frame: &Value) -> Result<(), Box<dyn Error>> {
-        self.ensure_connected()?;
-        send_frame(&self.ws, frame)
-    }
-
-    /// Re-send a subscribe frame for every tracked subscription, reusing each subscription's original
-    /// correlationId and parameters, so streaming resumes after a reconnect.
-    fn resubscribe_all(&self) {
-        let cache_frames: Vec<Value> = {
-            let map = self.shared.cache_listeners.lock().unwrap();
-            map.iter()
-                .flat_map(|(cache_id, subs)| {
-                    subs.iter().map(move |s| {
-                        subscribe_frame(&s.cid, cache_id, false, s.send_snapshot, s.key.as_deref(), s.mode.as_deref())
-                    })
-                })
-                .collect()
-        };
-        let counter_frames: Vec<Value> = {
-            let map = self.shared.counter_listeners.lock().unwrap();
-            map.iter()
-                .flat_map(|(cache_id, subs)| {
-                    subs.iter().map(move |s| {
-                        subscribe_frame(&s.cid, cache_id, true, s.send_snapshot, s.key.as_deref(), None)
-                    })
-                })
-                .collect()
-        };
-        for frame in cache_frames.iter().chain(counter_frames.iter()) {
-            let _ = send_frame(&self.ws, frame);
-        }
+        self.link.ensure_connected()?;
+        send_frame(&self.link.ws, frame)
     }
 
     // ------------------------------------------------------------------ cache commands
@@ -631,10 +650,20 @@ impl AeronBidiClient {
     where
         F: Fn(CacheUpdateEvent) + Send + Sync + 'static,
     {
+        self.subscribe_observed(cache_id, send_snapshot, key, mode, listener, Arc::new(|_| {}))
+    }
+
+    /// As [`Self::subscribe_with`], also reporting connection changes to `on_state` so the caller can tell when
+    /// updates may have been missed (see [`ConnectionState`]).
+    pub fn subscribe_observed<F>(&self, cache_id: &str, send_snapshot: bool, key: Option<&str>, mode: Option<&str>, listener: F, on_state: StateHandler) -> Result<BidiSubscription, Box<dyn Error>>
+    where
+        F: Fn(CacheUpdateEvent) + Send + Sync + 'static,
+    {
         let cid = new_correlation_id();
         // Reconnect (if needed) before registering, so a replay triggered here does not also re-send
         // the subscription we are about to send below.
-        self.ensure_connected()?;
+        self.link.ensure_connected()?;
+        on_state(ConnectionState::Connected);
         self.shared
             .cache_listeners
             .lock()
@@ -647,13 +676,14 @@ impl AeronBidiClient {
                 send_snapshot,
                 key: key.map(str::to_string),
                 mode: mode.map(str::to_string),
+                on_state,
             });
         self.send_subscribe(&cid, cache_id, false, send_snapshot, key, mode)?;
         Ok(BidiSubscription {
             correlation_id: cid,
             cache_id: cache_id.to_string(),
             counters: false,
-            ws: self.ws.clone(),
+            ws: self.link.ws.clone(),
             shared: self.shared.clone(),
             closed: false,
         })
@@ -673,10 +703,20 @@ impl AeronBidiClient {
     where
         F: Fn(CounterUpdateEvent) + Send + Sync + 'static,
     {
+        self.subscribe_counter_observed(cache_id, send_snapshot, key, listener, Arc::new(|_| {}))
+    }
+
+    /// As [`Self::subscribe_counter_with`], also reporting connection changes to `on_state` so the caller can tell when
+    /// updates may have been missed (see [`ConnectionState`]).
+    pub fn subscribe_counter_observed<F>(&self, cache_id: &str, send_snapshot: bool, key: Option<&str>, listener: F, on_state: StateHandler) -> Result<BidiSubscription, Box<dyn Error>>
+    where
+        F: Fn(CounterUpdateEvent) + Send + Sync + 'static,
+    {
         let cid = new_correlation_id();
         // Reconnect (if needed) before registering, so a replay triggered here does not also re-send
         // the subscription we are about to send below.
-        self.ensure_connected()?;
+        self.link.ensure_connected()?;
+        on_state(ConnectionState::Connected);
         self.shared
             .counter_listeners
             .lock()
@@ -688,13 +728,14 @@ impl AeronBidiClient {
                 listener: Arc::new(listener),
                 send_snapshot,
                 key: key.map(str::to_string),
+                on_state,
             });
         self.send_subscribe(&cid, cache_id, true, send_snapshot, key, None)?;
         Ok(BidiSubscription {
             correlation_id: cid,
             cache_id: cache_id.to_string(),
             counters: true,
-            ws: self.ws.clone(),
+            ws: self.link.ws.clone(),
             shared: self.shared.clone(),
             closed: false,
         })
@@ -793,8 +834,11 @@ impl AeronBidiClient {
         let (tx, rx) = channel();
         self.shared.pending_sub_ack.lock().unwrap().insert(cid.to_string(), tx);
         let frame = subscribe_frame(cid, cache_id, counters, send_snapshot, key, mode);
-        if let Err(e) = self.send(&frame) {
+        // Written directly rather than through `send`: if the connection has just dropped, reconnecting
+        // here would replay this subscription and then send it a second time.
+        if let Err(e) = send_frame(&self.link.ws, &frame) {
             self.shared.pending_sub_ack.lock().unwrap().remove(cid);
+            self.shared.remove_listener(counters, cache_id, cid);
             return Err(e);
         }
         // Best-effort barrier: proceed regardless of whether the ack arrives in time.
@@ -806,52 +850,61 @@ impl AeronBidiClient {
 
 impl Drop for AeronBidiClient {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
+        self.link.running.store(false, Ordering::SeqCst);
         // Close the socket so a blocked/looping reader observes end-of-stream and exits.
-        if let Ok(mut ws) = self.ws.lock() {
+        if let Ok(mut ws) = self.link.ws.lock() {
             let _ = ws.close(None);
         }
         self.shared.fail_all("AeronBidiClient closed");
-        if let Some(handle) = self.reader_thread.lock().unwrap().take() {
-            let _ = handle.join();
+        if let Some(handle) = self.reader_thread.take() {
+            // A dialling reader delivers nothing more once stopped, so it is left to exit alone.
+            if !self.link.reader_dialling.load(Ordering::SeqCst) {
+                let _ = handle.join();
+            }
         }
     }
 }
 
 // ------------------------------------------------------------------ reader / dispatch
 
-fn read_loop(ws: Arc<Mutex<Ws>>, shared: Arc<Shared>, running: Arc<AtomicBool>, connected: Arc<AtomicBool>) {
-    while running.load(Ordering::Acquire) {
+/// Reads for the lifetime of the client, reconnecting when the connection drops if anything is
+/// subscribed (a subscriber that sends no commands would otherwise never recover).
+fn read_loop(link: &Link) {
+    // Full jitter, so many clients that lost the same server at once do not all redial together.
+    let mut backoff = FullJitterBackoff::new(Duration::from_millis(500), Duration::from_secs(30));
+    while !link.stopped() {
+        if !link.connected.load(Ordering::Acquire) {
+            if !link.shared.has_subscriptions() {
+                std::thread::sleep(IDLE_POLL);
+                continue;
+            }
+            sleep_unless_stopped(backoff.next_delay(), || link.stopped() || link.connected.load(Ordering::Acquire));
+            link.reader_dialling.store(true, Ordering::SeqCst);
+            if !link.stopped() {
+                let _ = link.ensure_connected(); // retried on the next pass
+            }
+            link.reader_dialling.store(false, Ordering::SeqCst);
+            continue;
+        }
         let msg = {
-            let mut sock = ws.lock().unwrap();
+            let mut sock = link.ws.lock().unwrap();
             sock.read_message()
         };
         match msg {
             Ok(Message::Text(txt)) => {
+                // Reset on data rather than on connecting, so a server that accepts and then drops
+                // connections is still backed off from.
+                backoff.reset();
                 if let Ok(value) = serde_json::from_str::<Value>(&txt) {
-                    dispatch(&value, &shared);
+                    dispatch(&value, &link.shared);
                 }
             }
             Ok(Message::Binary(_)) | Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
-            Ok(Message::Close(_))
-            | Err(tungstenite::Error::ConnectionClosed)
-            | Err(tungstenite::Error::AlreadyClosed) => {
-                // Connection dropped. Fail in-flight requests and mark disconnected so the next send
-                // reconnects. `connected` is cleared *before* returning so a concurrent reconnect's
-                // join() cannot hang.
-                shared.fail_all("bidi connection closed");
-                connected.store(false, Ordering::Release);
-                break;
-            }
             Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                 // Read poll expired; release the lock (via drop above) and let writers run.
             }
-            Err(_) => {
-                // Any other error means the socket is unusable; treat it as a drop.
-                shared.fail_all("bidi connection closed");
-                connected.store(false, Ordering::Release);
-                break;
-            }
+            // Closed by the server, or any other error, which leaves the socket unusable.
+            Ok(Message::Close(_)) | Err(_) => link.on_dropped(),
         }
         // Yield so command threads can take the socket lock to write.
         std::thread::sleep(Duration::from_millis(1));
@@ -965,12 +1018,15 @@ fn dispatch_stream_update(cid: &str, msg: &Value, shared: &Shared) {
     {
         let listeners = shared.cache_listeners.lock().unwrap();
         if let Some(list) = listeners.get(&cache_id) {
+            // Snapshot entries carry the id of the subscription that asked for them.
+            let snapshot = list.iter().any(|s| s.cid == cid);
             let event = CacheUpdateEvent {
                 cache_id: cache_id.clone(),
                 event_type: event_type.clone(),
                 item_key: key.clone(),
                 item_value: if value.is_null() { None } else { Some(value_to_string(&value)) },
                 request_id: cid.to_string(),
+                snapshot,
             };
             for s in list.iter() {
                 (s.listener)(event.clone());
@@ -980,12 +1036,14 @@ fn dispatch_stream_update(cid: &str, msg: &Value, shared: &Shared) {
     {
         let listeners = shared.counter_listeners.lock().unwrap();
         if let Some(list) = listeners.get(&cache_id) {
+            let snapshot = list.iter().any(|s| s.cid == cid);
             let event = CounterUpdateEvent {
                 cache_id: cache_id.clone(),
                 event_type: event_type.clone(),
                 item_key: key.clone(),
                 item_value: if value.is_null() { None } else { Some(value_to_i64(&value)) },
                 request_id: cid.to_string(),
+                snapshot,
             };
             for s in list.iter() {
                 (s.listener)(event.clone());
@@ -1055,6 +1113,14 @@ fn subscribe_frame(cid: &str, cache_id: &str, counters: bool, send_snapshot: boo
     })
 }
 
+fn dial(endpoint: &Url) -> Result<Ws, Box<dyn Error>> {
+    let (mut socket, _resp) = connect(endpoint.clone())?;
+    // Give the reader a bounded blocking read so it periodically releases the socket lock for
+    // writers (single WebSocket does both read and write in tungstenite).
+    set_ws_read_timeout(&mut socket, READ_POLL_TIMEOUT);
+    Ok(socket)
+}
+
 fn send_frame(ws: &Arc<Mutex<Ws>>, frame: &Value) -> Result<(), Box<dyn Error>> {
     let text = serde_json::to_string(frame)?;
     let mut sock = ws.lock().unwrap();
@@ -1064,15 +1130,6 @@ fn send_frame(ws: &Arc<Mutex<Ws>>, frame: &Value) -> Result<(), Box<dyn Error>> 
         Ok(()) => Ok(()),
         Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(()),
         Err(e) => Err(e.into()),
-    }
-}
-
-/// Set a read timeout on the underlying TCP stream so the reader periodically releases the socket
-/// lock for writers. Best-effort: only the plain (`ws://`) stream is handled; the bidi endpoint is
-/// used over `ws://`.
-fn set_read_timeout(ws: &mut Ws, timeout: Option<Duration>) {
-    if let MaybeTlsStream::Plain(s) = ws.get_mut() {
-        let _ = s.set_read_timeout(timeout);
     }
 }
 
@@ -1155,8 +1212,13 @@ mod tests {
 
         let events = Arc::new(Mutex::new(Vec::<CacheUpdateEvent>::new()));
         let sink = events.clone();
+        let (on_dropped, dropped) = channel();
         let _sub = client
-            .subscribe(&cache_id, move |e| sink.lock().unwrap().push(e))
+            .subscribe_observed(&cache_id, false, None, None, move |e| sink.lock().unwrap().push(e), Arc::new(move |state| {
+                if state == ConnectionState::Disconnected {
+                    let _ = on_dropped.send(());
+                }
+            }))
             .expect("subscribe");
 
         client.put_item(&cache_id, "before", "v0").expect("put before");
@@ -1168,23 +1230,18 @@ mod tests {
 
         // Force an involuntary drop: close the underlying socket directly.
         {
-            let mut sock = client.ws.lock().unwrap();
+            let mut sock = client.link.ws.lock().unwrap();
             let _ = sock.close(None);
             let _ = sock.write_pending();
         }
-        // Wait for the reader thread to observe the drop.
-        for _ in 0..100 {
-            if !client.connected.load(Ordering::Acquire) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!client.connected.load(Ordering::Acquire), "drop not observed by reader");
+        // Wait for the drop to be observed. The state is used rather than `connected`, which a
+        // background reconnect may already have set again.
+        dropped.recv_timeout(Duration::from_secs(2)).expect("drop not observed by reader");
 
         // Next command should transparently reconnect.
         let r = client.put_item(&cache_id, "after", "v1").expect("put after drop");
         assert_eq!(r.operation_status, "SUCCESS");
-        assert!(client.connected.load(Ordering::Acquire), "did not reconnect");
+        assert!(client.link.connected.load(Ordering::Acquire), "did not reconnect");
 
         // The replayed subscription must resume delivering updates. Re-registration on the new
         // connection can land slightly after reconnect (notably on a slow RAFT backend), and any event
@@ -1276,6 +1333,7 @@ mod tests {
             listener: Arc::new(move |e| sink.lock().unwrap().push(e)),
             send_snapshot: false,
             key: None,
+            on_state: Arc::new(|_| {}),
             mode: None,
         });
         // Note: streamUpdate.correlationId is the causing command's id, not the subscription id.
@@ -1298,6 +1356,7 @@ mod tests {
             listener: Arc::new(move |e| sink.lock().unwrap().push(e)),
             send_snapshot: false,
             key: None,
+            on_state: Arc::new(|_| {}),
         });
         dispatch(&json!({"type": "streamUpdate", "correlationId": "cmd-1", "eventType": "ADD_ITEM", "cacheId": "cc", "key": "hits", "value": 15}), &shared);
         let events = got.lock().unwrap();

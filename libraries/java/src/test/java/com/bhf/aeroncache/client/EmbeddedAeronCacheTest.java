@@ -49,20 +49,20 @@ public class EmbeddedAeronCacheTest {
     @Test
     public void testSubscribeDelegatesToClient() {
         ReconnectingWebSocket mockWebSocket = mock(ReconnectingWebSocket.class);
-        when(mockClient.subscribe(eq("test-cache"), anyBoolean(), isNull(), isNull(), any(AeronCacheSubscriber.class))).thenReturn(mockWebSocket);
+        when(mockClient.subscribe(eq("test-cache"), anyBoolean(), isNull(), isNull(), any(AeronCacheSubscriber.class), any())).thenReturn(mockWebSocket);
 
         AeronCacheSubscriber subscriber = mock(AeronCacheSubscriber.class);
         ReconnectingWebSocket returnedWs = cache.subscribe(subscriber);
 
         assertEquals(mockWebSocket, returnedWs);
-        verify(mockClient, times(1)).subscribe(eq("test-cache"), eq(false), isNull(), isNull(), eq(subscriber));
+        verify(mockClient, times(1)).subscribe(eq("test-cache"), eq(false), isNull(), isNull(), eq(subscriber), any());
     }
 
     @Test
     public void testUpdatesLocalCacheViaSubscriptionAndReturnsLocalValue() {
         ReconnectingWebSocket mockWebSocket = mock(ReconnectingWebSocket.class);
         ArgumentCaptor<AeronCacheSubscriber> captor = ArgumentCaptor.forClass(AeronCacheSubscriber.class);
-        when(mockClient.subscribe(eq("test-cache"), anyBoolean(), isNull(), isNull(), captor.capture())).thenReturn(mockWebSocket);
+        when(mockClient.subscribe(eq("test-cache"), anyBoolean(), isNull(), isNull(), captor.capture(), any())).thenReturn(mockWebSocket);
 
         cache.subscribe(new AeronCacheSubscriber() {});
 
@@ -93,7 +93,7 @@ public class EmbeddedAeronCacheTest {
     public void testPatchItemEventDoesNotOverwriteLocalValue() {
         ReconnectingWebSocket mockWebSocket = mock(ReconnectingWebSocket.class);
         ArgumentCaptor<AeronCacheSubscriber> captor = ArgumentCaptor.forClass(AeronCacheSubscriber.class);
-        when(mockClient.subscribe(eq("test-cache"), anyBoolean(), isNull(), isNull(), captor.capture())).thenReturn(mockWebSocket);
+        when(mockClient.subscribe(eq("test-cache"), anyBoolean(), isNull(), isNull(), captor.capture(), any())).thenReturn(mockWebSocket);
 
         cache.subscribe(new AeronCacheSubscriber() {});
         AeronCacheSubscriber registeredSubscriber = captor.getValue();

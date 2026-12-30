@@ -162,7 +162,10 @@ particular). Follow the reassembly logic in the reference clients.
 -   **Dependencies**: prefer lightweight standard libraries for HTTP and WebSockets
     (`requests`/`aiohttp`, `fetch`, `reqwest`, Java HTTP client). For the Aeron gateway, use the
     language's official Aeron client and generate SBE codecs from the shared schema.
--   **Reconnection**: WebSocket subscriptions must handle reconnection and re-subscribe.
+-   **Reconnection**: subscriptions on every transport must reconnect in the background (not only on the next
+    command) with full-jitter backoff, and re-subscribe with their original hydration, key filters and mode. They
+    must report connection status to the caller and flag snapshot entries on events. Embedded caches must drop keys
+    deleted during the outage. See "Reconnection" in the root `README.md`.
 -   **Parity**: match the reference clients' public API, naming, and sample coverage. A complete
     language implementation ships `sync-sample`, `async-sample`, `streaming-sample`,
     `bulk-sample`, and `bidi-sample` under `samples/<language>/` (plus `aeron-sample` where the

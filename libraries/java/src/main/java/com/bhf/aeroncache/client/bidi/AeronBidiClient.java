@@ -1,5 +1,6 @@
 package com.bhf.aeroncache.client.bidi;
 
+import com.bhf.aeroncache.client.ConnectionState;
 import com.bhf.aeroncache.models.BulkCacheOpsRequest;
 import com.bhf.aeroncache.models.BulkCacheOpsResponse;
 import com.bhf.aeroncache.models.CacheItem;
@@ -43,8 +44,10 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
@@ -78,6 +81,11 @@ public class AeronBidiClient implements AutoCloseable {
     // 50ms settle removed it entirely across repeated runs, and this margin is well above that while
     // costing nothing outside reconnect.
     private static final long RESUBSCRIBE_SETTLE_MS = 250L;
+
+    /** Smallest background reconnect delay; the full-jitter window starts here and doubles each attempt. */
+    private static final long RECONNECT_BASE_MS = 500L;
+    /** Upper bound on the reconnect delay, so backoff plateaus instead of growing without limit. */
+    private static final long RECONNECT_CAP_MS = 30_000L;
 
     // Client -> server op discriminators (WsOp).
     private static final String CREATE_CACHE = "CREATE_CACHE";
@@ -113,7 +121,13 @@ public class AeronBidiClient implements AutoCloseable {
     private final ExecutorService sendExecutor =
             Executors.newSingleThreadExecutor(daemonFactory("aeron-bidi-send"));
 
+    private final ExecutorService reconnectExecutor =
+            Executors.newSingleThreadExecutor(daemonFactory("aeron-bidi-reconnect"));
+
     private final Object connectLock = new Object();
+    private boolean reconnectScheduled;
+    // Consecutive reconnects without receiving data, driving the backoff window.
+    private final AtomicInteger reconnectAttempts = new AtomicInteger();
     private volatile WebSocket webSocket;
     private volatile boolean closed = false;
 
@@ -168,11 +182,9 @@ public class AeronBidiClient implements AutoCloseable {
             if (webSocket != null) {
                 return webSocket;
             }
-            // A non-empty subscription set means we are re-establishing a dropped connection and must
-            // replay those subscriptions once the new socket is open.
-            final boolean reconnecting = !subscriptions.isEmpty();
+            final WebSocket ws;
             try {
-                webSocket = httpClient.newWebSocketBuilder()
+                ws = httpClient.newWebSocketBuilder()
                         .buildAsync(URI.create(wsUrl + "/api/ws/v1/bidi"), new BidiListener())
                         .get(requestTimeoutMs, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
@@ -181,39 +193,95 @@ public class AeronBidiClient implements AutoCloseable {
             } catch (ExecutionException | TimeoutException e) {
                 throw new RuntimeException("Failed to connect to " + wsUrl + "/api/ws/v1/bidi", e);
             }
-            if (reconnecting) {
-                // Let the server reap the dropped connection's subscriptions before replaying,
-                // otherwise its late teardown clobbers the fresh registration (see the constant).
-                try {
-                    Thread.sleep(RESUBSCRIBE_SETTLE_MS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new RuntimeException("Interrupted settling reconnect to " + wsUrl, e);
-                }
-                resubscribeAll();
+            notifyState(ConnectionState.CONNECTED);
+            // Assigned only once the replay is queued, so no other thread's frame can get ahead of it.
+            replaySubscriptions(ws);
+            webSocket = ws;
+            if (closed || ws.isInputClosed()) {
+                // Closed by close() or dropped by the server before it was visible to either's handler.
+                onDropped(ws, new IllegalStateException("WebSocket closed while connecting"));
+                ws.abort();
+                throw new IllegalStateException("Connection to " + wsUrl + " closed while connecting");
             }
-            return webSocket;
+            return ws;
         }
     }
 
-    /** Clear the connection reference if it is still {@code ws}, so the next send rebuilds it. */
-    private void clearWebSocket(WebSocket ws) {
+    /**
+     * The connection ended. Subscriptions are told, and re-established in the background: a subscriber that
+     * sends no commands would otherwise never recover.
+     */
+    private void onDropped(WebSocket ws, Throwable cause) {
         synchronized (connectLock) {
-            if (webSocket == ws) {
-                webSocket = null;
+            if (webSocket != ws) {
+                return; // already handled, or never became the current connection
+            }
+            failAllPending(cause);
+            notifyState(ConnectionState.DISCONNECTED);
+            webSocket = null;
+            scheduleReconnect();
+        }
+    }
+
+    private void notifyState(ConnectionState state) {
+        for (List<SubRegistration> regs : subscriptions.values()) {
+            for (SubRegistration reg : regs) {
+                try {
+                    reg.onState.accept(state);
+                } catch (RuntimeException e) {
+                    LOG.log(System.Logger.Level.WARNING, "Connection state listener failed", e);
+                }
+            }
+        }
+    }
+
+    /** Called under {@link #connectLock}, which also guards {@link #reconnectScheduled}. */
+    private void scheduleReconnect() {
+        if (closed || reconnectScheduled || subscriptions.isEmpty()) {
+            return;
+        }
+        reconnectScheduled = true;
+        // Full jitter, so many clients that lost the same server at once do not all redial together.
+        final long window = Math.min(RECONNECT_CAP_MS,
+                RECONNECT_BASE_MS << Math.min(reconnectAttempts.getAndIncrement(), 20));
+        CompletableFuture.delayedExecutor(ThreadLocalRandom.current().nextLong(window + 1),
+                TimeUnit.MILLISECONDS, reconnectExecutor).execute(this::reconnect);
+    }
+
+    private void reconnect() {
+        synchronized (connectLock) {
+            reconnectScheduled = false;
+            if (closed || webSocket != null || subscriptions.isEmpty()) {
+                return;
+            }
+            try {
+                ensureConnected();
+            } catch (RuntimeException e) {
+                LOG.log(System.Logger.Level.DEBUG, "Reconnect failed; retrying", e);
+                scheduleReconnect();
             }
         }
     }
 
     /**
-     * Re-send a subscribe frame for every tracked subscription, reusing each subscription's original
-     * correlationId and parameters. Called under {@link #connectLock} once a reconnect's socket is open
-     * so streaming resumes for subscriptions that outlived the dropped connection.
+     * Send a subscribe frame for every tracked subscription, reusing each subscription's original
+     * correlationId and parameters. Called under {@link #connectLock} once a socket is open so streaming
+     * resumes for subscriptions that outlived a dropped connection.
      */
-    private void resubscribeAll() {
+    private void replaySubscriptions(WebSocket ws) {
+        if (subscriptions.isEmpty()) {
+            return;
+        }
+        // Let the server reap the dropped connection's subscriptions before replaying, otherwise its late
+        // teardown clobbers the fresh registration (see the constant).
+        try {
+            Thread.sleep(RESUBSCRIBE_SETTLE_MS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         for (List<SubRegistration> regs : subscriptions.values()) {
             for (SubRegistration reg : regs) {
-                rawSend(buildSubscribeFrame(reg.correlationId, reg.cacheId, reg.counters,
+                rawSend(ws, buildSubscribeFrame(reg.correlationId, reg.cacheId, reg.counters,
                         reg.sendSnapshot, reg.key, reg.mode));
             }
         }
@@ -251,6 +319,7 @@ public class AeronBidiClient implements AutoCloseable {
             }
         }
         sendExecutor.shutdownNow();
+        reconnectExecutor.shutdownNow();
         failAllPending(new IllegalStateException("AeronBidiClient closed"));
     }
 
@@ -598,8 +667,14 @@ public class AeronBidiClient implements AutoCloseable {
      */
     public BidiSubscription subscribe(String cacheId, boolean sendSnapshot, String key, String mode,
                                       Consumer<CacheUpdateEvent> listener) {
+        return subscribe(cacheId, sendSnapshot, key, mode, listener, state -> { });
+    }
+
+    /** @param onState told of each connect and involuntary disconnect; see {@link ConnectionState}. */
+    public BidiSubscription subscribe(String cacheId, boolean sendSnapshot, String key, String mode,
+                                      Consumer<CacheUpdateEvent> listener, Consumer<ConnectionState> onState) {
         return doSubscribe(cacheId, sendSnapshot, key, mode, false,
-                new SubRegistration(listener, null, false));
+                new SubRegistration(listener, null, false, onState));
     }
 
     public BidiSubscription subscribeCounter(String cacheId, Consumer<CounterUpdateEvent> listener) {
@@ -618,8 +693,14 @@ public class AeronBidiClient implements AutoCloseable {
      */
     public BidiSubscription subscribeCounter(String cacheId, boolean sendSnapshot, String key,
                                              Consumer<CounterUpdateEvent> listener) {
+        return subscribeCounter(cacheId, sendSnapshot, key, listener, state -> { });
+    }
+
+    /** @param onState told of each connect and involuntary disconnect; see {@link ConnectionState}. */
+    public BidiSubscription subscribeCounter(String cacheId, boolean sendSnapshot, String key,
+                                             Consumer<CounterUpdateEvent> listener, Consumer<ConnectionState> onState) {
         return doSubscribe(cacheId, sendSnapshot, key, null, true,
-                new SubRegistration(null, listener, true));
+                new SubRegistration(null, listener, true, onState));
     }
 
     private BidiSubscription doSubscribe(String cacheId, boolean sendSnapshot, String key, String mode,
@@ -630,12 +711,16 @@ public class AeronBidiClient implements AutoCloseable {
         registration.sendSnapshot = sendSnapshot;
         registration.key = key;
         registration.mode = mode;
-        subscriptions.computeIfAbsent(cacheId, k -> new CopyOnWriteArrayList<>()).add(registration);
-
         final CompletableFuture<List<String>> ack = new CompletableFuture<>();
-        pendingSubscribeAcks.put(cid, ack);
-
-        send(buildSubscribeFrame(cid, cacheId, counters, sendSnapshot, key, mode));
+        // Under the lock, and connecting before registering, so that the subscription is sent either here or
+        // by a reconnect's replay but not both, and sees every connection change from here on.
+        synchronized (connectLock) {
+            final WebSocket ws = ensureConnected();
+            registration.onState.accept(ConnectionState.CONNECTED);
+            subscriptions.computeIfAbsent(cacheId, k -> new CopyOnWriteArrayList<>()).add(registration);
+            pendingSubscribeAcks.put(cid, ack);
+            rawSend(ws, buildSubscribeFrame(cid, cacheId, counters, sendSnapshot, key, mode));
+        }
 
         awaitSubscribeAck(cid, ack);
         return new BidiSubscription(this, cid, cacheId, counters);
@@ -649,12 +734,16 @@ public class AeronBidiClient implements AutoCloseable {
                 subscriptions.remove(cacheId, regs);
             }
         }
+        final WebSocket ws = webSocket;
+        if (ws == null) {
+            return; // the server forgot the subscription with the connection, and it will not be replayed
+        }
         final ObjectNode frame = objectMapper.createObjectNode();
         frame.put("type", "unsubscribe");
         frame.put("correlationId", UUID.randomUUID().toString());
         frame.put("counters", counters);
         frame.put("cacheId", cacheId);
-        send(frame);
+        rawSend(ws, frame);
     }
 
     private void awaitSubscribeAck(String correlationId, CompletableFuture<List<String>> ack) {
@@ -759,19 +848,15 @@ public class AeronBidiClient implements AutoCloseable {
     }
 
     private void send(ObjectNode frame) {
-        ensureConnected();
-        rawSend(frame);
+        rawSend(ensureConnected(), frame);
     }
 
-    /** Enqueue a frame on the current socket without (re)establishing the connection. */
-    private void rawSend(ObjectNode frame) {
+    /** Enqueue a frame on {@code ws} without (re)establishing the connection. */
+    private void rawSend(WebSocket ws, ObjectNode frame) {
         final String text = frame.toString();
         sendExecutor.execute(() -> {
             try {
-                final WebSocket ws = webSocket;
-                if (ws != null) {
-                    ws.sendText(text, true).get();
-                }
+                ws.sendText(text, true).get();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (Exception e) {
@@ -902,6 +987,8 @@ public class AeronBidiClient implements AutoCloseable {
         final String eventType = text(msg, "eventType");
         final String key = text(msg, "key");
         final JsonNode value = msg.get("value");
+        // Snapshot entries carry the id of the subscription that asked for them.
+        final boolean snapshot = regs.stream().anyMatch(reg -> reg.correlationId.equals(cid));
         for (SubRegistration reg : regs) {
             if (reg.counters) {
                 final CounterUpdateEvent event = new CounterUpdateEvent();
@@ -910,6 +997,7 @@ public class AeronBidiClient implements AutoCloseable {
                 event.setItemKey(key);
                 event.setItemValue(value == null || value.isNull() ? null : value.asLong());
                 event.setRequestId(cid);
+                event.setSnapshot(snapshot);
                 if (reg.counterListener != null) {
                     reg.counterListener.accept(event);
                 }
@@ -920,6 +1008,7 @@ public class AeronBidiClient implements AutoCloseable {
                 event.setItemKey(key);
                 event.setItemValue(value == null || value.isNull() ? null : value.asText());
                 event.setRequestId(cid);
+                event.setSnapshot(snapshot);
                 if (reg.cacheListener != null) {
                     reg.cacheListener.accept(event);
                 }
@@ -994,6 +1083,9 @@ public class AeronBidiClient implements AutoCloseable {
             if (last) {
                 final String raw = buffer.toString();
                 buffer.setLength(0);
+                // Reset on data rather than on connecting, so a server that accepts and then drops connections
+                // is still backed off from.
+                reconnectAttempts.set(0);
                 try {
                     dispatch(objectMapper.readTree(raw));
                 } catch (Exception e) {
@@ -1006,14 +1098,12 @@ public class AeronBidiClient implements AutoCloseable {
 
         @Override
         public void onError(WebSocket ws, Throwable error) {
-            clearWebSocket(ws);
-            failAllPending(error);
+            onDropped(ws, error);
         }
 
         @Override
         public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
-            clearWebSocket(ws);
-            failAllPending(new IllegalStateException("WebSocket closed: " + statusCode + " " + reason));
+            onDropped(ws, new IllegalStateException("WebSocket closed: " + statusCode + " " + reason));
             return null;
         }
     }
@@ -1055,6 +1145,7 @@ public class AeronBidiClient implements AutoCloseable {
         final Consumer<CacheUpdateEvent> cacheListener;
         final Consumer<CounterUpdateEvent> counterListener;
         final boolean counters;
+        final Consumer<ConnectionState> onState;
         volatile String correlationId;
         // Subscribe parameters, retained so the subscription can be replayed on reconnect.
         volatile String cacheId;
@@ -1063,10 +1154,11 @@ public class AeronBidiClient implements AutoCloseable {
         volatile String mode;
 
         SubRegistration(Consumer<CacheUpdateEvent> cacheListener, Consumer<CounterUpdateEvent> counterListener,
-                        boolean counters) {
+                        boolean counters, Consumer<ConnectionState> onState) {
             this.cacheListener = cacheListener;
             this.counterListener = counterListener;
             this.counters = counters;
+            this.onState = onState;
         }
     }
 

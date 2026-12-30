@@ -68,7 +68,10 @@ class CacheUpdateEvent:
     requestId: str
     itemKey: Optional[str] = None
     itemValue: Optional[str] = None
-    
+    # Whether this is part of a hydration snapshot (existing contents being replayed) rather than a live
+    # change. Set by this client; not part of the wire format.
+    snapshot: bool = False
+
     @classmethod
     def from_dict(cls, data: dict):
         return cls(
@@ -93,6 +96,9 @@ class CounterUpdateEvent:
     requestId: str
     itemKey: Optional[str] = None
     itemValue: Optional[int] = None
+    # Whether this is part of a hydration snapshot (existing contents being replayed) rather than a live
+    # change. Set by this client; not part of the wire format.
+    snapshot: bool = False
 
     @classmethod
     def from_dict(cls, data: dict):

@@ -54,7 +54,7 @@ public class EmbeddedCounterCacheTest {
     public void testUpdatesLocalCacheViaSubscription() {
         ReconnectingWebSocket mockWebSocket = mock(ReconnectingWebSocket.class);
         ArgumentCaptor<CounterCacheSubscriber> captor = ArgumentCaptor.forClass(CounterCacheSubscriber.class);
-        when(mockClient.subscribeCounter(eq("test-counter"), eq(false), captor.capture())).thenReturn(mockWebSocket);
+        when(mockClient.subscribeCounter(eq("test-counter"), eq(false), isNull(), captor.capture(), any())).thenReturn(mockWebSocket);
 
         cache.subscribe(new CounterCacheSubscriber() {});
 

@@ -54,6 +54,11 @@ export interface CacheUpdateEvent {
     requestId: string;
     itemKey?: string;
     itemValue?: string;
+    /**
+     * Whether this is part of a hydration snapshot (existing contents being replayed) rather than a live
+     * change. Set by this client; not part of the wire format.
+     */
+    snapshot?: boolean;
 }
 
 // --- Counters ---
@@ -90,6 +95,11 @@ export interface CounterUpdateEvent {
     requestId: string;
     itemKey?: string;
     itemValue?: number;
+    /**
+     * Whether this is part of a hydration snapshot (existing contents being replayed) rather than a live
+     * change. Set by this client; not part of the wire format.
+     */
+    snapshot?: boolean;
 }
 
 export interface CacheItem {

@@ -1,5 +1,7 @@
 package com.bhf.aeroncache.client.gateway;
 
+import com.bhf.aeroncache.client.ConnectionState;
+import com.bhf.aeroncache.gateway.messages.SubscriptionMode;
 import com.bhf.aeroncache.models.CacheUpdateEvent;
 import com.bhf.aeroncache.models.CreateResponse;
 import io.aeron.Aeron;
@@ -77,7 +79,8 @@ class AeronGatewayClientReconnectLoopbackTest {
 
             // Subscribe and prove the subscription delivers before any drop.
             final List<CacheUpdateEvent> events = new CopyOnWriteArrayList<>();
-            client.subscribe("sub-cache", events::add);
+            final List<ConnectionState> states = new CopyOnWriteArrayList<>();
+            client.subscribe("sub-cache", false, SubscriptionMode.FULL, null, events::add, states::add);
             final LoopbackGatewayServer server1 = gateway.server;
             awaitTrue(() -> server1.isSubscribed("sub-cache"), "server never saw the subscription");
             assertTrue(produceUntilSeen(server1, events, "baseline"), "baseline update not delivered");
@@ -107,6 +110,7 @@ class AeronGatewayClientReconnectLoopbackTest {
             // ...and the subscription must resume delivering updates.
             assertTrue(produceUntilSeen(server2, events, "postreconnect"),
                     "subscription did not resume after reconnect (replay failed)");
+            assertEquals(List.of(ConnectionState.CONNECTED, ConnectionState.DISCONNECTED, ConnectionState.CONNECTED), states);
         } finally {
             client.close();
             CloseHelper.quietClose(gateway.runner);

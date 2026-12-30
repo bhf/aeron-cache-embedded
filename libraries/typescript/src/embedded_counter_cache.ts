@@ -6,13 +6,16 @@ import {
     CounterResponse,
     CounterUpdateEvent
 } from './models';
+import { ConnectionStatus, SnapshotResync } from './reconnect';
 
 export class EmbeddedCounterCache {
     private localCache: Map<string, number> = new Map();
+    private resync = new SnapshotResync(this.localCache);
 
     constructor(private client: AeronCacheClient, private cacheId: string) {}
 
     get(key: string): number | undefined {
+        this.resync.beforeRead();
         return this.localCache.get(key);
     }
 
@@ -51,7 +54,7 @@ export class EmbeddedCounterCache {
     subscribe(
         onMessage: (data: CounterUpdateEvent) => void,
         onError?: (err: any) => void,
-        onStatusChange?: (status: 'Connected' | 'Disconnected') => void,
+        onStatusChange?: (status: ConnectionStatus) => void,
         hydrate: boolean = false,
         keys?: string
     ): { close: () => void } {
@@ -59,17 +62,22 @@ export class EmbeddedCounterCache {
             this.updateLocalCache(data);
             onMessage(data);
         };
-        return this.client.subscribeCounter(this.cacheId, wrappedOnMessage, onError, onStatusChange, hydrate, keys);
+        return this.client.subscribeCounter(
+            this.cacheId, wrappedOnMessage, onError,
+            this.resync.statusCallback(hydrate, onStatusChange), hydrate, keys
+        );
     }
 
     private updateLocalCache(event: CounterUpdateEvent) {
         if (!event || !event.eventType) return;
+        this.resync.beforeUpdate(event.snapshot);
 
         switch (event.eventType) {
             case 'ADD_ITEM':
                 // `!= null` so that a counter value of 0 is stored, not skipped.
                 if (event.itemKey != null && event.itemValue != null) {
                     this.localCache.set(event.itemKey, event.itemValue);
+                    this.resync.confirm(event.itemKey);
                 }
                 break;
             case 'REMOVE_ITEM':

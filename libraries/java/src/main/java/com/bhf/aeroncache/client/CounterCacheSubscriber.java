@@ -1,7 +1,6 @@
 package com.bhf.aeroncache.client;
 
 import com.bhf.aeroncache.models.CounterUpdateEvent;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.http.WebSocket;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Consumer;
@@ -11,7 +10,7 @@ import java.util.function.Consumer;
  * It handles the WebSocket request(1) calls and provides lifecycle hooks.
  */
 public abstract class CounterCacheSubscriber implements WebSocket.Listener {
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final UpdateStreamDecoder<CounterUpdateEvent> decoder = new UpdateStreamDecoder<>(CounterUpdateEvent.class);
     private Consumer<CounterUpdateEvent> internalUpdater;
 
     /**
@@ -35,22 +34,22 @@ public abstract class CounterCacheSubscriber implements WebSocket.Listener {
 
     @Override
     public void onOpen(WebSocket webSocket) {
+        decoder.reset();
         webSocket.request(1);
     }
 
     @Override
     public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-        String payload = data.toString();
         try {
-            CounterUpdateEvent event = objectMapper.readValue(payload, CounterUpdateEvent.class);
-
-            onBeforeUpdate(event);
-
-            if (internalUpdater != null) {
-                internalUpdater.accept(event);
+            CounterUpdateEvent event = decoder.decode(data, last);
+            if (event != null) {
+                event.setSnapshot(decoder.isSnapshot(event.getRequestId()));
+                onBeforeUpdate(event);
+                if (internalUpdater != null) {
+                    internalUpdater.accept(event);
+                }
+                onAfterUpdate(event);
             }
-
-            onAfterUpdate(event);
         } catch (Exception e) {
             onError(webSocket, e);
         }

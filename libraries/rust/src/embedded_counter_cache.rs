@@ -1,20 +1,30 @@
-use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, RwLock};
-use tungstenite::{Message};
+use std::time::Duration;
+use tungstenite::Message;
+use crate::backoff::FullJitterBackoff;
+use crate::mirror::{self, Mirror};
+use crate::ws_stream::StreamDecoder;
 use crate::{AeronCacheClient, CounterUpdateEvent, CounterResponse, PutItemResponse, DeleteItemResponse, DeleteCacheResponse};
 
 pub struct EmbeddedCounterCache<'a> {
     client: &'a AeronCacheClient,
     cache_id: String,
-    local_cache: Arc<RwLock<HashMap<String, i64>>>,
+    local_cache: Arc<RwLock<Mirror<i64>>>,
 }
 
+/// A subscription driven by the caller: each [`Self::read_message`] applies one update to the local cache.
+///
+/// A dropped connection is re-established inside `read_message`, with the original hydration, key filters
+/// and mode. Each connection starts with the server's `subscribed` message, so any after the first marks a
+/// reconnect.
 pub struct UpdatingCounterWebSocket {
     socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-    client_ws_url: String,
-    cache_id: String,
-    local_cache: Arc<RwLock<HashMap<String, i64>>>,
+    url: url::Url,
+    hydrate: bool,
+    decoder: StreamDecoder,
+    backoff: FullJitterBackoff,
+    local_cache: Arc<RwLock<Mirror<i64>>>,
 }
 
 impl UpdatingCounterWebSocket {
@@ -23,8 +33,10 @@ impl UpdatingCounterWebSocket {
             match self.socket.read_message() {
                 Ok(msg) => {
                     if let Message::Text(ref text) = msg {
-                        if let Ok(event) = serde_json::from_str::<CounterUpdateEvent>(text) {
+                        self.backoff.reset();
+                        if let Some(event) = self.decoder.decode::<CounterUpdateEvent>(text) {
                             if let Ok(mut cache) = self.local_cache.write() {
+                                cache.before_update(event.snapshot);
                                 match event.event_type.as_str() {
                                     "ADD_ITEM" => {
                                         if let (Some(k), Some(v)) = (event.item_key, event.item_value) {
@@ -46,11 +58,18 @@ impl UpdatingCounterWebSocket {
                     }
                     return Ok(msg);
                 }
+                Err(tungstenite::Error::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(_) => {
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    let url = format!("{}/api/ws/v1/counter/{}", self.client_ws_url, self.cache_id);
-                    if let Ok((socket, _)) = tungstenite::connect(url::Url::parse(&url)?) {
-                        self.socket = socket;
+                    self.socket = loop {
+                        std::thread::sleep(self.backoff.next_delay());
+                        if let Ok((socket, _)) = tungstenite::connect(self.url.clone()) {
+                            break socket;
+                        }
+                    };
+                    self.decoder = StreamDecoder::default();
+                    if let Ok(mut cache) = self.local_cache.write() {
+                        cache.on_reconnect(self.hydrate);
                     }
                 }
             }
@@ -67,16 +86,12 @@ impl<'a> EmbeddedCounterCache<'a> {
         EmbeddedCounterCache {
             client,
             cache_id,
-            local_cache: Arc::new(RwLock::new(HashMap::new())),
+            local_cache: Arc::new(RwLock::new(Mirror::new())),
         }
     }
 
     pub fn get(&self, key: &str) -> Option<i64> {
-        if let Ok(cache) = self.local_cache.read() {
-            cache.get(key).copied()
-        } else {
-            None
-        }
+        mirror::read(&self.local_cache, |cache| cache.get(key).copied())
     }
 
     pub fn insert(&self, key: &str, value: i64) -> Result<PutItemResponse, Box<dyn Error>> {
@@ -153,11 +168,14 @@ impl<'a> EmbeddedCounterCache<'a> {
 
     /// Subscribe with optional key filters. (Patch `mode` is cache-only, so counters take `keys` only.)
     pub fn subscribe_filtered(&self, hydrate: bool, keys: Option<&str>) -> Result<UpdatingCounterWebSocket, Box<dyn Error>> {
-        let socket = self.client.subscribe_counter_filtered(&self.cache_id, hydrate, keys)?;
+        let url = self.client.subscription_counter_url(&self.cache_id, hydrate, keys)?;
+        let (socket, _) = tungstenite::connect(url.clone())?;
         Ok(UpdatingCounterWebSocket {
             socket,
-            client_ws_url: self.client.ws_url.clone(),
-            cache_id: self.cache_id.clone(),
+            url,
+            hydrate,
+            decoder: StreamDecoder::default(),
+            backoff: FullJitterBackoff::new(Duration::from_millis(500), Duration::from_secs(30)),
             local_cache: self.local_cache.clone(),
         })
     }

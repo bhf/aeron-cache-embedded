@@ -7,7 +7,20 @@ group = "com.bhf.aeroncache"
 version = "1.0.7"
 
 repositories {
+    // Google's mirror of Maven Central, tried first because Central rate-limits CI (HTTP 429).
+    maven("https://maven-central.storage-download.googleapis.com/maven2/") {
+        name = "MavenCentralMirror"
+    }
     mavenCentral()
+}
+
+configurations.configureEach {
+    resolutionStrategy.eachDependency {
+        if (requested.group == "org.agrona" && requested.name == "agrona") {
+            useVersion("1.23.0")
+            because("sbe-tool's version range would list agrona versions from Maven Central")
+        }
+    }
 }
 
 // Configuration holding the SBE tool used to generate the gateway wire-protocol codecs.

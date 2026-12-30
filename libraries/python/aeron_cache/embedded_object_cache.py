@@ -1,6 +1,7 @@
 
 import json
 
+from ._reconnect import SnapshotResync, invoke
 from .models import (
     PutItemResponse,
     GetItemResponse,
@@ -46,6 +47,7 @@ class EmbeddedObjectCache:
         self.client = client
         self.cache_id = cache_id
         self.cache = {}
+        self._resync = SnapshotResync(self.cache)
 
     def get(self, key):
         """The locally mirrored object (a ``dict``) for ``key``, or ``None`` if absent."""
@@ -88,24 +90,23 @@ class EmbeddedObjectCache:
     async def clear_async(self) -> DeleteCacheResponse:
         return await self.client.delete_cache_async(self.cache_id)
 
-    async def subscribe(self, callback, hydrate: bool = False, keys=None, mode=None):
+    async def subscribe(self, callback, hydrate: bool = False, keys=None, mode=None, on_status_change=None):
         async def wrapped_callback(event: CacheUpdateEvent):
             self._update_cache(event)
-            if callback:
-                import asyncio
-                if asyncio.iscoroutinefunction(callback):
-                    await callback(event)
-                else:
-                    callback(event)
-        return await self.client.subscribe(self.cache_id, wrapped_callback, hydrate=hydrate, keys=keys, mode=mode)
+            await invoke(callback, event)
+        return await self.client.subscribe(
+            self.cache_id, wrapped_callback, hydrate=hydrate, keys=keys, mode=mode,
+            on_status_change=self._resync.status_callback(hydrate, on_status_change))
 
     def _update_cache(self, event: CacheUpdateEvent):
+        self._resync.before_update(event.snapshot)
         event_type = event.eventType
         if event_type == 'ADD_ITEM':
-            if event.itemKey and event.itemValue:
+            if event.itemKey is not None and event.itemValue is not None:
                 self.cache[event.itemKey] = self._parse_object(event.itemValue)
+                self._resync.confirm(event.itemKey)
         elif event_type == 'PATCH_ITEM':
-            if event.itemKey and event.itemValue:
+            if event.itemKey is not None and event.itemValue is not None:
                 delta = self._parse_object(event.itemValue)
                 existing = self.cache.get(event.itemKey) or {}
                 self.cache[event.itemKey] = _deep_merge(existing, delta)

@@ -7,6 +7,7 @@
 //! returns a [`CacheSubscription`] handle that unsubscribes when dropped — independent of whether the
 //! underlying transport is a WebSocket or an Aeron subscription.
 
+use crate::ws_stream::{StreamDecoder, StreamEvent};
 use crate::{
     AeronCacheClient, CacheUpdateEvent, CounterResponse, CounterUpdateEvent, CreateResponse,
     DeleteCacheResponse, DeleteItemResponse, GetItemResponse, PatchItemResponse, PutItemResponse,
@@ -15,13 +16,43 @@ use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 /// Callback types for streaming updates.
 pub type CacheHandler = Arc<dyn Fn(CacheUpdateEvent) + Send + Sync>;
 pub type CounterHandler = Arc<dyn Fn(CounterUpdateEvent) + Send + Sync>;
+/// Callback type for connection changes under a subscription. See [`ConnectionState`].
+pub type StateHandler = Arc<dyn Fn(ConnectionState) + Send + Sync>;
+
+/// The state of the connection carrying a subscription.
+///
+/// `Connected` is reported when the subscription is first made and after every reconnect, always before
+/// any update from that connection. A `Connected` that follows a `Disconnected` therefore marks a gap:
+/// changes made in between are not streamed, and if the subscription hydrates, the entries that follow
+/// with `snapshot` set are the complete current contents. A key missing from them was deleted.
+///
+/// State callbacks run on the thread that delivers updates (the first `Connected` on the subscribing
+/// thread), so like update callbacks they must not block or issue commands on the same client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connected,
+    Disconnected,
+}
+
+/// A state handler that runs `action` on each reconnect, i.e. on every `Connected` but the first.
+pub(crate) fn on_reconnect(action: impl Fn() + Send + Sync + 'static) -> StateHandler {
+    let dropped = AtomicBool::new(false);
+    Arc::new(move |state| match state {
+        ConnectionState::Disconnected => dropped.store(true, Ordering::Release),
+        ConnectionState::Connected => {
+            if dropped.swap(false, Ordering::AcqRel) {
+                action();
+            }
+        }
+    })
+}
 
 /// A handle to an active subscription. Dropping it unsubscribes / stops the background reader.
 pub trait CacheSubscription: Send {}
@@ -58,8 +89,22 @@ pub trait CacheTransport {
     /// (`"full"` — streams full values as `ADD_ITEM` — or `"patch"` — streams only changed fields as
     /// `PATCH_ITEM`). Underpins [`crate::EmbeddedObjects`]'s patch-mode subscriptions.
     fn subscribe_cache_updates_filtered(&self, cache_id: &str, hydrate: bool, keys: Option<&str>, mode: Option<&str>, handler: CacheHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>>;
+    /// As [`Self::subscribe_cache_updates_filtered`], also reporting connection changes to `on_state` so
+    /// the caller can tell when updates may have been missed (see [`ConnectionState`]).
+    ///
+    /// The default implementation is for transports that cannot observe their connection, and never
+    /// calls `on_state`. Every transport in this crate overrides it.
+    fn subscribe_cache_updates_observed(&self, cache_id: &str, hydrate: bool, keys: Option<&str>, mode: Option<&str>, handler: CacheHandler, on_state: StateHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
+        let _ = on_state;
+        self.subscribe_cache_updates_filtered(cache_id, hydrate, keys, mode, handler)
+    }
     /// Subscribe to streaming updates for a counter cache.
     fn subscribe_counter_updates(&self, cache_id: &str, hydrate: bool, handler: CounterHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>>;
+    /// The counter-cache equivalent of [`Self::subscribe_cache_updates_observed`].
+    fn subscribe_counter_updates_observed(&self, cache_id: &str, hydrate: bool, handler: CounterHandler, on_state: StateHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
+        let _ = on_state;
+        self.subscribe_counter_updates(cache_id, hydrate, handler)
+    }
 
     // ---- embedded caches ----
     /// A transport-neutral local-mirroring cache backed by this transport.
@@ -90,9 +135,14 @@ pub trait CacheTransport {
 
 // ------------------------------------------------------------------ HTTP+WS transport
 
+/// How often a waiting reader re-checks whether it has been stopped.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
 /// A background WebSocket reader that drives update callbacks. Stops on drop.
 pub struct WsSubscription {
     stop: Arc<AtomicBool>,
+    /// Set while the reader may be blocked dialling, when dropping must not wait for it.
+    reconnecting: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -100,44 +150,72 @@ impl CacheSubscription for WsSubscription {}
 
 impl Drop for WsSubscription {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            // A reconnecting reader delivers nothing more once stopped, so it is left to exit alone.
+            if !self.reconnecting.load(Ordering::SeqCst) {
+                let _ = h.join();
+            }
         }
     }
 }
 
-/// Set a read timeout on the underlying TCP stream so the reader loop can observe the stop flag while
-/// otherwise blocked waiting for data.
-fn set_ws_read_timeout(socket: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>, timeout: Duration) {
-    if let MaybeTlsStream::Plain(s) = socket.get_mut() {
-        let _ = s.set_read_timeout(Some(timeout));
+/// Set a read timeout on the underlying TCP stream so a reader blocked waiting for data periodically
+/// regains control, to observe a stop flag or let writers take the socket.
+pub(crate) fn set_ws_read_timeout(socket: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>, timeout: Duration) {
+    let stream = match socket.get_mut() {
+        MaybeTlsStream::Plain(s) => s,
+        MaybeTlsStream::Rustls(s) => s.get_mut(),
+        _ => return,
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+}
+
+/// Sleep for `duration`, returning early once `stop` is set.
+pub(crate) fn sleep_unless_stopped(duration: Duration, stopped: impl Fn() -> bool) {
+    let deadline = Instant::now() + duration;
+    while !stopped() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(remaining.min(STOP_CHECK_INTERVAL));
     }
 }
 
-/// Spawn a background thread that reads text frames from `socket`, reconnecting via `reconnect_url` on
-/// error, and passes each frame's text to `on_text` until the returned subscription is dropped.
-fn spawn_ws_reader<F>(
-    mut socket: WebSocket<MaybeTlsStream<std::net::TcpStream>>,
-    reconnect_url: String,
-    on_text: F,
-) -> WsSubscription
-where
-    F: Fn(&str) + Send + 'static,
-{
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = stop.clone();
+/// Connect to `url` and spawn a background thread that decodes its updates, reconnecting to the same
+/// `url` when the connection drops, until the returned subscription is dropped.
+fn spawn_ws_reader<E: StreamEvent>(
+    url: url::Url,
+    on_event: impl Fn(E) + Send + 'static,
+    on_state: StateHandler,
+) -> Result<WsSubscription, Box<dyn Error>> {
+    let (mut socket, _) = tungstenite::connect(url.clone())?;
     set_ws_read_timeout(&mut socket, Duration::from_millis(300));
+    let stop = Arc::new(AtomicBool::new(false));
+    let reconnecting = Arc::new(AtomicBool::new(false));
+    let subscription_stop = stop.clone();
+    let subscription_reconnecting = reconnecting.clone();
+    on_state(ConnectionState::Connected);
     let handle = std::thread::spawn(move || {
+        let stopped = || stop.load(Ordering::SeqCst);
+        let mut decoder = StreamDecoder::default();
         // Full-jitter backoff between reconnect attempts, so many readers that lost the same
         // backend at once do not all redial on the same tick (a reconnect storm).
         let mut backoff = crate::backoff::FullJitterBackoff::new(
             Duration::from_millis(500),
             Duration::from_secs(30),
         );
-        while !stop_thread.load(Ordering::Acquire) {
+        while !stopped() {
             match socket.read_message() {
-                Ok(Message::Text(text)) => on_text(&text),
+                Ok(Message::Text(text)) => {
+                    // Reset on data rather than on connecting, so a server that accepts and then
+                    // drops connections is still backed off from.
+                    backoff.reset();
+                    if let Some(event) = decoder.decode(&text) {
+                        on_event(event);
+                    }
+                }
                 Ok(_) => {}
                 Err(tungstenite::Error::Io(e))
                     if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -145,22 +223,32 @@ where
                     // idle read timeout — loop to re-check the stop flag
                 }
                 Err(_) => {
-                    if stop_thread.load(Ordering::Acquire) {
-                        break;
+                    if stopped() {
+                        return;
                     }
-                    std::thread::sleep(backoff.next_delay());
-                    if let Ok(url) = url::Url::parse(&reconnect_url) {
-                        if let Ok((mut s, _)) = tungstenite::connect(url) {
-                            set_ws_read_timeout(&mut s, Duration::from_millis(300));
-                            socket = s;
-                            backoff.reset();
+                    on_state(ConnectionState::Disconnected);
+                    reconnecting.store(true, Ordering::SeqCst);
+                    socket = loop {
+                        sleep_unless_stopped(backoff.next_delay(), stopped);
+                        if stopped() {
+                            return;
                         }
+                        if let Ok((s, _)) = tungstenite::connect(url.clone()) {
+                            break s;
+                        }
+                    };
+                    reconnecting.store(false, Ordering::SeqCst);
+                    if stopped() {
+                        return;
                     }
+                    set_ws_read_timeout(&mut socket, Duration::from_millis(300));
+                    decoder = StreamDecoder::default();
+                    on_state(ConnectionState::Connected);
                 }
             }
         }
     });
-    WsSubscription { stop, handle: Some(handle) }
+    Ok(WsSubscription { stop: subscription_stop, reconnecting: subscription_reconnecting, handle: Some(handle) })
 }
 
 impl CacheTransport for AeronCacheClient {
@@ -212,27 +300,21 @@ impl CacheTransport for AeronCacheClient {
     }
 
     fn subscribe_cache_updates_filtered(&self, cache_id: &str, hydrate: bool, keys: Option<&str>, mode: Option<&str>, handler: CacheHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
-        let socket = self.subscribe_filtered(cache_id, hydrate, keys, mode)?;
-        let base = self.ws_url.trim_end_matches('/').to_string();
-        let reconnect_url = format!("{base}/api/ws/v1/cache/{cache_id}");
-        let sub = spawn_ws_reader(socket, reconnect_url, move |text| {
-            if let Ok(event) = serde_json::from_str::<CacheUpdateEvent>(text) {
-                handler(event);
-            }
-        });
-        Ok(Box::new(sub))
+        self.subscribe_cache_updates_observed(cache_id, hydrate, keys, mode, handler, Arc::new(|_| {}))
+    }
+
+    fn subscribe_cache_updates_observed(&self, cache_id: &str, hydrate: bool, keys: Option<&str>, mode: Option<&str>, handler: CacheHandler, on_state: StateHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
+        let url = self.subscription_url(cache_id, hydrate, keys, mode)?;
+        Ok(Box::new(spawn_ws_reader(url, move |event: CacheUpdateEvent| handler(event), on_state)?))
     }
 
     fn subscribe_counter_updates(&self, cache_id: &str, hydrate: bool, handler: CounterHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
-        let socket = self.subscribe_counter_ext(cache_id, hydrate)?;
-        let base = self.ws_url.trim_end_matches('/').to_string();
-        let reconnect_url = format!("{base}/api/ws/v1/counter/{cache_id}");
-        let sub = spawn_ws_reader(socket, reconnect_url, move |text| {
-            if let Ok(event) = serde_json::from_str::<CounterUpdateEvent>(text) {
-                handler(event);
-            }
-        });
-        Ok(Box::new(sub))
+        self.subscribe_counter_updates_observed(cache_id, hydrate, handler, Arc::new(|_| {}))
+    }
+
+    fn subscribe_counter_updates_observed(&self, cache_id: &str, hydrate: bool, handler: CounterHandler, on_state: StateHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
+        let url = self.subscription_counter_url(cache_id, hydrate, None)?;
+        Ok(Box::new(spawn_ws_reader(url, move |event: CounterUpdateEvent| handler(event), on_state)?))
     }
 }
 
@@ -294,12 +376,20 @@ impl CacheTransport for AeronGatewayClient {
     }
 
     fn subscribe_cache_updates_filtered(&self, cache_id: &str, hydrate: bool, keys: Option<&str>, mode: Option<&str>, handler: CacheHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
-        let sub = self.subscribe_with(cache_id, hydrate, mode, keys, move |event| handler(event))?;
+        self.subscribe_cache_updates_observed(cache_id, hydrate, keys, mode, handler, Arc::new(|_| {}))
+    }
+
+    fn subscribe_cache_updates_observed(&self, cache_id: &str, hydrate: bool, keys: Option<&str>, mode: Option<&str>, handler: CacheHandler, on_state: StateHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
+        let sub = self.subscribe_observed(cache_id, hydrate, mode, keys, move |event| handler(event), on_state)?;
         Ok(Box::new(sub))
     }
 
     fn subscribe_counter_updates(&self, cache_id: &str, hydrate: bool, handler: CounterHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
-        let sub = self.subscribe_counter_ext(cache_id, hydrate, move |event| handler(event))?;
+        self.subscribe_counter_updates_observed(cache_id, hydrate, handler, Arc::new(|_| {}))
+    }
+
+    fn subscribe_counter_updates_observed(&self, cache_id: &str, hydrate: bool, handler: CounterHandler, on_state: StateHandler) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
+        let sub = self.subscribe_counter_observed(cache_id, hydrate, move |event| handler(event), on_state)?;
         Ok(Box::new(sub))
     }
 }

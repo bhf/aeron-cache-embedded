@@ -10,7 +10,10 @@
 //! cache.insert("k", "v").unwrap();
 //! ```
 
-use crate::transport::{CacheHandler, CacheSubscription, CacheTransport, CounterHandler};
+use crate::mirror::{self, Mirror};
+use crate::transport::{
+    on_reconnect, CacheHandler, CacheSubscription, CacheTransport, CounterHandler,
+};
 use crate::{
     CacheUpdateEvent, CounterResponse, CounterUpdateEvent, DeleteCacheResponse, DeleteItemResponse,
     GetItemResponse, PatchItemResponse, PutItemResponse,
@@ -24,22 +27,22 @@ use std::sync::{Arc, RwLock};
 pub struct EmbeddedCache<'a> {
     transport: &'a dyn CacheTransport,
     cache_id: String,
-    local: Arc<RwLock<HashMap<String, String>>>,
+    local: Arc<RwLock<Mirror<String>>>,
 }
 
 impl<'a> EmbeddedCache<'a> {
     pub fn new(transport: &'a dyn CacheTransport, cache_id: String) -> Self {
-        EmbeddedCache { transport, cache_id, local: Arc::new(RwLock::new(HashMap::new())) }
+        EmbeddedCache { transport, cache_id, local: Arc::new(RwLock::new(Mirror::new())) }
     }
 
     /// Read a value from the local mirror (no network round-trip).
     pub fn get(&self, key: &str) -> Option<String> {
-        self.local.read().ok().and_then(|m| m.get(key).cloned())
+        mirror::read(&self.local, |m| m.get(key).cloned())
     }
 
     /// Snapshot of the local mirror.
     pub fn snapshot(&self) -> HashMap<String, String> {
-        self.local.read().map(|m| m.clone()).unwrap_or_default()
+        mirror::read(&self.local, |m| m.clone())
     }
 
     pub fn insert(&self, key: &str, value: &str) -> Result<PutItemResponse, Box<dyn Error>> {
@@ -71,12 +74,24 @@ impl<'a> EmbeddedCache<'a> {
     pub fn subscribe_ext(&self, hydrate: bool) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
         let local = self.local.clone();
         let handler: CacheHandler = Arc::new(move |event: CacheUpdateEvent| update_cache_local(&local, event));
-        self.transport.subscribe_cache_updates(&self.cache_id, hydrate, handler)
+        self.transport.subscribe_cache_updates_observed(
+            &self.cache_id, hydrate, None, None, handler, on_reconnect(resync(&self.local, hydrate)))
     }
 }
 
-fn update_cache_local(local: &Arc<RwLock<HashMap<String, String>>>, event: CacheUpdateEvent) {
+/// The reconnect action for a mirror: repair it from the new snapshot, or clear it if there is none.
+fn resync<V: Send + Sync + 'static>(local: &Arc<RwLock<Mirror<V>>>, hydrate: bool) -> impl Fn() + Send + Sync + 'static {
+    let local = local.clone();
+    move || {
+        if let Ok(mut m) = local.write() {
+            m.on_reconnect(hydrate);
+        }
+    }
+}
+
+fn update_cache_local(local: &Arc<RwLock<Mirror<String>>>, event: CacheUpdateEvent) {
     if let Ok(mut m) = local.write() {
+        m.before_update(event.snapshot);
         match event.event_type.as_str() {
             "ADD_ITEM" => {
                 if let (Some(k), Some(v)) = (event.item_key, event.item_value) {
@@ -103,20 +118,20 @@ fn update_cache_local(local: &Arc<RwLock<HashMap<String, String>>>, event: Cache
 pub struct EmbeddedCounters<'a> {
     transport: &'a dyn CacheTransport,
     cache_id: String,
-    local: Arc<RwLock<HashMap<String, i64>>>,
+    local: Arc<RwLock<Mirror<i64>>>,
 }
 
 impl<'a> EmbeddedCounters<'a> {
     pub fn new(transport: &'a dyn CacheTransport, cache_id: String) -> Self {
-        EmbeddedCounters { transport, cache_id, local: Arc::new(RwLock::new(HashMap::new())) }
+        EmbeddedCounters { transport, cache_id, local: Arc::new(RwLock::new(Mirror::new())) }
     }
 
     pub fn get(&self, key: &str) -> Option<i64> {
-        self.local.read().ok().and_then(|m| m.get(key).copied())
+        mirror::read(&self.local, |m| m.get(key).copied())
     }
 
     pub fn snapshot(&self) -> HashMap<String, i64> {
-        self.local.read().map(|m| m.clone()).unwrap_or_default()
+        mirror::read(&self.local, |m| m.clone())
     }
 
     pub fn insert(&self, key: &str, value: i64) -> Result<PutItemResponse, Box<dyn Error>> {
@@ -158,12 +173,14 @@ impl<'a> EmbeddedCounters<'a> {
     pub fn subscribe_ext(&self, hydrate: bool) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
         let local = self.local.clone();
         let handler: CounterHandler = Arc::new(move |event: CounterUpdateEvent| update_counter_local(&local, event));
-        self.transport.subscribe_counter_updates(&self.cache_id, hydrate, handler)
+        self.transport.subscribe_counter_updates_observed(
+            &self.cache_id, hydrate, handler, on_reconnect(resync(&self.local, hydrate)))
     }
 }
 
-fn update_counter_local(local: &Arc<RwLock<HashMap<String, i64>>>, event: CounterUpdateEvent) {
+fn update_counter_local(local: &Arc<RwLock<Mirror<i64>>>, event: CounterUpdateEvent) {
     if let Ok(mut m) = local.write() {
+        m.before_update(event.snapshot);
         match event.event_type.as_str() {
             "ADD_ITEM" => {
                 if let (Some(k), Some(v)) = (event.item_key, event.item_value) {
@@ -193,22 +210,22 @@ fn update_counter_local(local: &Arc<RwLock<HashMap<String, i64>>>, event: Counte
 pub struct EmbeddedObjects<'a> {
     transport: &'a dyn CacheTransport,
     cache_id: String,
-    local: Arc<RwLock<HashMap<String, Value>>>,
+    local: Arc<RwLock<Mirror<Value>>>,
 }
 
 impl<'a> EmbeddedObjects<'a> {
     pub fn new(transport: &'a dyn CacheTransport, cache_id: String) -> Self {
-        EmbeddedObjects { transport, cache_id, local: Arc::new(RwLock::new(HashMap::new())) }
+        EmbeddedObjects { transport, cache_id, local: Arc::new(RwLock::new(Mirror::new())) }
     }
 
     /// Read an object from the local mirror (no network round-trip).
     pub fn get(&self, key: &str) -> Option<Value> {
-        self.local.read().ok().and_then(|m| m.get(key).cloned())
+        mirror::read(&self.local, |m| m.get(key).cloned())
     }
 
     /// Snapshot of the local mirror.
     pub fn snapshot(&self) -> HashMap<String, Value> {
-        self.local.read().map(|m| m.clone()).unwrap_or_default()
+        mirror::read(&self.local, |m| m.clone())
     }
 
     pub fn insert(&self, key: &str, value: &Value) -> Result<PutItemResponse, Box<dyn Error>> {
@@ -252,12 +269,14 @@ impl<'a> EmbeddedObjects<'a> {
     pub fn subscribe_filtered(&self, hydrate: bool, keys: Option<&str>, mode: Option<&str>) -> Result<Box<dyn CacheSubscription>, Box<dyn Error>> {
         let local = self.local.clone();
         let handler: CacheHandler = Arc::new(move |event: CacheUpdateEvent| update_object_local(&local, event));
-        self.transport.subscribe_cache_updates_filtered(&self.cache_id, hydrate, keys, mode, handler)
+        self.transport.subscribe_cache_updates_observed(
+            &self.cache_id, hydrate, keys, mode, handler, on_reconnect(resync(&self.local, hydrate)))
     }
 }
 
-fn update_object_local(local: &Arc<RwLock<HashMap<String, Value>>>, event: CacheUpdateEvent) {
+fn update_object_local(local: &Arc<RwLock<Mirror<Value>>>, event: CacheUpdateEvent) {
     if let Ok(mut m) = local.write() {
+        m.before_update(event.snapshot);
         match event.event_type.as_str() {
             "ADD_ITEM" => {
                 if let (Some(k), Some(v)) = (event.item_key, event.item_value) {
@@ -272,8 +291,9 @@ fn update_object_local(local: &Arc<RwLock<HashMap<String, Value>>>, event: Cache
                 if let (Some(k), Some(v)) = (event.item_key, event.item_value) {
                     if let Ok(delta) = serde_json::from_str::<Value>(&v) {
                         if delta.is_object() {
-                            let base = m.remove(&k).unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-                            m.insert(k, deep_merge(base, delta));
+                            m.update_with(k, |base| {
+                                deep_merge(base.unwrap_or_else(|| Value::Object(serde_json::Map::new())), delta)
+                            });
                         }
                     }
                 }
@@ -326,6 +346,7 @@ mod tests {
             item_key: key.map(|s| s.to_string()),
             item_value: value.map(|s| s.to_string()),
             request_id: "123".to_string(),
+            snapshot: false,
         }
     }
 
@@ -349,36 +370,36 @@ mod tests {
 
     #[test]
     fn update_object_local_add_then_patch_merges() {
-        let local = Arc::new(RwLock::new(HashMap::new()));
+        let local = Arc::new(RwLock::new(Mirror::new()));
         update_object_local(&local, event("ADD_ITEM", Some("doc"), Some(r#"{"a":1,"b":{"c":2}}"#)));
         update_object_local(&local, event("PATCH_ITEM", Some("doc"), Some(r#"{"b":{"d":3}}"#)));
-        assert_eq!(local.read().unwrap().get("doc").unwrap(), &json!({"a":1,"b":{"c":2,"d":3}}));
+        assert_eq!(mirror::read(&local, |m| m.clone()).get("doc").unwrap(), &json!({"a":1,"b":{"c":2,"d":3}}));
     }
 
     #[test]
     fn update_object_local_patch_on_absent_key_starts_from_delta() {
-        let local = Arc::new(RwLock::new(HashMap::new()));
+        let local = Arc::new(RwLock::new(Mirror::new()));
         update_object_local(&local, event("PATCH_ITEM", Some("doc"), Some(r#"{"a":1}"#)));
-        assert_eq!(local.read().unwrap().get("doc").unwrap(), &json!({"a":1}));
+        assert_eq!(mirror::read(&local, |m| m.clone()).get("doc").unwrap(), &json!({"a":1}));
     }
 
     #[test]
     fn update_object_local_remove_and_clear() {
-        let local = Arc::new(RwLock::new(HashMap::new()));
+        let local = Arc::new(RwLock::new(Mirror::new()));
         update_object_local(&local, event("ADD_ITEM", Some("doc"), Some(r#"{"a":1}"#)));
         update_object_local(&local, event("REMOVE_ITEM", Some("doc"), None));
-        assert!(local.read().unwrap().get("doc").is_none());
+        assert!(mirror::read(&local, |m| m.clone()).get("doc").is_none());
         update_object_local(&local, event("ADD_ITEM", Some("doc"), Some(r#"{"a":1}"#)));
         update_object_local(&local, event("CLEAR_CACHE", None, None));
-        assert!(local.read().unwrap().is_empty());
+        assert!(mirror::read(&local, |m| m.is_empty()));
     }
 
     #[test]
     fn update_cache_local_ignores_patch_item() {
-        let local = Arc::new(RwLock::new(HashMap::new()));
+        let local = Arc::new(RwLock::new(Mirror::new()));
         update_cache_local(&local, event("ADD_ITEM", Some("doc"), Some(r#"{"a":1,"b":2}"#)));
         // A stray PATCH_ITEM delta must NOT clobber the full stored value in the string mirror.
         update_cache_local(&local, event("PATCH_ITEM", Some("doc"), Some(r#"{"b":3}"#)));
-        assert_eq!(local.read().unwrap().get("doc").unwrap(), r#"{"a":1,"b":2}"#);
+        assert_eq!(mirror::read(&local, |m| m.clone()).get("doc").unwrap(), r#"{"a":1,"b":2}"#);
     }
 }

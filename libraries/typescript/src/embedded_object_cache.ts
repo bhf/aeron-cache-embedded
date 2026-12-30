@@ -7,6 +7,7 @@ import {
     PatchItemResponse,
     CacheUpdateEvent
 } from './models';
+import { ConnectionStatus, SnapshotResync } from './reconnect';
 
 export type JsonObject = Record<string, any>;
 
@@ -23,11 +24,13 @@ export type JsonObject = Record<string, any>;
  */
 export class EmbeddedObjectCache {
     private localCache: Map<string, JsonObject> = new Map();
+    private resync = new SnapshotResync(this.localCache);
 
     constructor(private client: AeronCacheClient, private cacheId: string) {}
 
     /** The locally mirrored object for `key`, or `undefined` if absent. */
     get<T extends JsonObject = JsonObject>(key: string): T | undefined {
+        this.resync.beforeRead();
         return this.localCache.get(key) as T | undefined;
     }
 
@@ -61,7 +64,7 @@ export class EmbeddedObjectCache {
     subscribe(
         onMessage: (data: CacheUpdateEvent) => void,
         onError?: (err: any) => void,
-        onStatusChange?: (status: 'Connected' | 'Disconnected') => void,
+        onStatusChange?: (status: ConnectionStatus) => void,
         hydrate: boolean = false,
         keys?: string,
         mode?: 'full' | 'patch'
@@ -70,20 +73,25 @@ export class EmbeddedObjectCache {
             this.updateLocalCache(data);
             onMessage(data);
         };
-        return this.client.subscribe(this.cacheId, wrappedOnMessage, onError, onStatusChange, hydrate, keys, mode);
+        return this.client.subscribe(
+            this.cacheId, wrappedOnMessage, onError,
+            this.resync.statusCallback(hydrate, onStatusChange), hydrate, keys, mode
+        );
     }
 
     private updateLocalCache(event: CacheUpdateEvent) {
         if (!event || !event.eventType) return;
+        this.resync.beforeUpdate(event.snapshot);
 
         switch (event.eventType) {
             case 'ADD_ITEM':
-                if (event.itemKey && event.itemValue) {
+                if (event.itemKey != null && event.itemValue != null) {
                     this.localCache.set(event.itemKey, EmbeddedObjectCache.parseObject(event.itemValue));
+                    this.resync.confirm(event.itemKey);
                 }
                 break;
             case 'PATCH_ITEM':
-                if (event.itemKey && event.itemValue) {
+                if (event.itemKey != null && event.itemValue != null) {
                     const delta = EmbeddedObjectCache.parseObject(event.itemValue);
                     const existing = this.localCache.get(event.itemKey) ?? {};
                     this.localCache.set(event.itemKey, EmbeddedObjectCache.deepMerge(existing, delta));

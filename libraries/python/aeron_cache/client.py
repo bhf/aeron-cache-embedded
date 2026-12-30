@@ -1,25 +1,11 @@
 import requests
 import json
 import asyncio
-import random
 import aiohttp
 import websockets
 from urllib.parse import urlencode
 
-# Smallest reconnect delay; the full-jitter window starts here and doubles each failed attempt.
-_RECONNECT_BASE_SECONDS = 0.5
-# Upper bound on the reconnect delay, so backoff plateaus instead of growing without limit.
-_RECONNECT_CAP_SECONDS = 30.0
-
-
-def _next_reconnect_delay_seconds(attempt: int) -> float:
-    """
-    Full-jitter capped exponential backoff: a uniform random delay in [0, min(cap, base*2**attempt)].
-    The cap bounds the wait; the randomness decorrelates many clients that lost the same server at once,
-    so they do not all reconnect at the same instant and re-storm it.
-    """
-    window = min(_RECONNECT_CAP_SECONDS, _RECONNECT_BASE_SECONDS * (2 ** min(attempt, 20)))
-    return random.uniform(0, window)
+from ._reconnect import invoke, next_reconnect_delay_seconds
 from .embedded_cache import EmbeddedAeronCache
 from .embedded_counter_cache import EmbeddedCounterCache
 from .embedded_object_cache import EmbeddedObjectCache
@@ -617,7 +603,7 @@ class AeronCacheClient:
             params["mode"] = mode.value if hasattr(mode, "value") else mode
         return ("?" + urlencode(params)) if params else ""
 
-    async def subscribe(self, cache_ids: str, on_message, hydrate: bool = False, keys=None, mode=None):
+    async def subscribe(self, cache_ids: str, on_message, hydrate: bool = False, keys=None, mode=None, on_status_change=None):
         """
         Subscribe to updates for one or more caches.
         :param cache_ids: Comma-separated list of cache IDs.
@@ -625,6 +611,10 @@ class AeronCacheClient:
         :param hydrate: Whether to request initial hydration.
         :param keys: Optional key filter(s) — a comma-separated string or list of ``cacheId:key`` / bare ``key`` tokens.
         :param mode: Optional subscription mode, ``"full"`` (default) or ``"patch"`` (cache-only; emits PATCH_ITEM events).
+        :param on_status_change: Optional callback given ``"Connected"`` on every connect and ``"Disconnected"``
+            when an established connection drops. A ``"Connected"`` after a ``"Disconnected"`` marks a gap:
+            changes made in between are not streamed, and with ``hydrate`` the events that follow with
+            ``snapshot`` set are the complete current contents, so a key missing from them was deleted.
         """
         prefix = "/api/ws/v1/cache/hydrate" if hydrate else "/api/ws/v1/cache"
         if "," in cache_ids:
@@ -632,25 +622,9 @@ class AeronCacheClient:
 
         uri = f"{self.ws_url.rstrip('/')}{prefix}/{cache_ids}{self._ws_query(keys, mode)}"
 
-        attempt = 0
-        while True:
-            try:
-                async with websockets.connect(uri) as websocket:
-                    attempt = 0  # connected: clear the backoff window
-                    async for message in websocket:
-                        data = json.loads(message)
-                        event = CacheUpdateEvent.from_dict(data)
-                        if asyncio.iscoroutinefunction(on_message):
-                            await on_message(event)
-                        else:
-                            on_message(event)
-            except Exception as e:
-                delay = _next_reconnect_delay_seconds(attempt)
-                attempt += 1
-                print(f"WebSocket error: {e}. Reconnecting in {delay:.1f}s...")
-                await asyncio.sleep(delay)
+        await self._stream(uri, CacheUpdateEvent, on_message, on_status_change)
 
-    async def subscribe_counter(self, cache_ids: str, on_message, hydrate: bool = False, keys=None):
+    async def subscribe_counter(self, cache_ids: str, on_message, hydrate: bool = False, keys=None, on_status_change=None):
         """
         Subscribe to updates for one or more counter caches.
         :param cache_ids: Comma-separated list of counter cache IDs.
@@ -658,6 +632,10 @@ class AeronCacheClient:
         :param hydrate: Whether to request initial hydration.
         :param keys: Optional key filter(s) — a comma-separated string or list of ``cacheId:key`` / bare ``key`` tokens.
             (Patch ``mode`` is cache-only and is not supported for counter subscriptions.)
+        :param on_status_change: Optional callback given ``"Connected"`` on every connect and ``"Disconnected"``
+            when an established connection drops. A ``"Connected"`` after a ``"Disconnected"`` marks a gap:
+            changes made in between are not streamed, and with ``hydrate`` the events that follow with
+            ``snapshot`` set are the complete current contents, so a key missing from them was deleted.
         """
         prefix = "/api/ws/v1/counter/hydrate" if hydrate else "/api/ws/v1/counter"
         if "," in cache_ids:
@@ -665,20 +643,38 @@ class AeronCacheClient:
 
         uri = f"{self.ws_url.rstrip('/')}{prefix}/{cache_ids}{self._ws_query(keys)}"
 
+        await self._stream(uri, CounterUpdateEvent, on_message, on_status_change)
+
+    async def _stream(self, uri, event_type, on_message, on_status_change):
+        """Deliver updates from ``uri``, reconnecting to it whenever the connection ends, until cancelled."""
         attempt = 0
         while True:
+            connected = False
+            reason = "connection closed by server"
             try:
                 async with websockets.connect(uri) as websocket:
-                    attempt = 0  # connected: clear the backoff window
+                    connected = True
+                    await invoke(on_status_change, "Connected")
+                    subscription_id = None
                     async for message in websocket:
+                        # Reset on data rather than on connecting, so a server that accepts and then drops
+                        # connections is still backed off from.
+                        attempt = 0
                         data = json.loads(message)
-                        event = CounterUpdateEvent.from_dict(data)
-                        if asyncio.iscoroutinefunction(on_message):
-                            await on_message(event)
-                        else:
-                            on_message(event)
+                        if data.get("type") == "subscribed":
+                            subscription_id = data.get("requestId")
+                            continue
+                        event = event_type.from_dict(data)
+                        # Snapshot entries carry the subscription's own id; live updates carry the id of the
+                        # request that caused them.
+                        event.snapshot = subscription_id is not None and event.requestId == subscription_id
+                        await invoke(on_message, event)
             except Exception as e:
-                delay = _next_reconnect_delay_seconds(attempt)
-                attempt += 1
-                print(f"WebSocket error: {e}. Reconnecting in {delay:.1f}s...")
-                await asyncio.sleep(delay)
+                reason = e
+            # A clean close ends the loop above without an exception, so both paths back off here.
+            if connected:
+                await invoke(on_status_change, "Disconnected")
+            delay = next_reconnect_delay_seconds(attempt)
+            attempt += 1
+            print(f"WebSocket error: {reason}. Reconnecting in {delay:.1f}s...")
+            await asyncio.sleep(delay)

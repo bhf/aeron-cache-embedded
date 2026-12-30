@@ -16,6 +16,7 @@ import uuid
 
 import websockets
 
+from ._reconnect import next_reconnect_delay_seconds
 from .models import (
     CreateResponse,
     PutItemResponse,
@@ -80,6 +81,10 @@ class AeronBidiClient:
         self.request_timeout = request_timeout
         self._ws = None
         self._reader_task = None
+        # Background reconnect, running while a dropped connection still has subscriptions.
+        self._reconnect_task = None
+        # Consecutive reconnects without receiving data, driving the backoff window.
+        self._reconnect_attempts = 0
         self._closed = False
         self._connect_lock = asyncio.Lock()
         # correlationId -> asyncio.Future for single-response commands
@@ -111,16 +116,24 @@ class AeronBidiClient:
                 raise ConnectionError("AeronBidiClient is closed")
             if self._ws is not None:
                 return
-            reconnecting = bool(self._subs)
             ws = await websockets.connect(f"{self.ws_url}/api/ws/v1/bidi")
+            try:
+                self._notify_status("Connected")
+                if self._subs:
+                    # Let the server reap the dropped connection's subscriptions before replaying,
+                    # otherwise its late teardown clobbers the fresh registration (see the constant).
+                    await asyncio.sleep(_RESUBSCRIBE_SETTLE_SECONDS)
+                    # Resume streaming for subscriptions that outlived the dropped connection.
+                    await self._resubscribe_all(ws)
+                if self._closed:
+                    raise ConnectionError("AeronBidiClient is closed")
+            except BaseException:
+                self._notify_status("Disconnected")
+                await ws.close()
+                raise
+            # Set last, so that no other task sends on the new socket until the replay is done.
             self._ws = ws
             self._reader_task = asyncio.create_task(self._read_loop(ws))
-            if reconnecting:
-                # Let the server reap the dropped connection's subscriptions before replaying,
-                # otherwise its late teardown clobbers the fresh registration (see the constant).
-                await asyncio.sleep(_RESUBSCRIBE_SETTLE_SECONDS)
-                # Resume streaming for subscriptions that outlived the dropped connection.
-                await self._resubscribe_all(ws)
 
     async def close(self):
         self._closed = True
@@ -129,6 +142,9 @@ class AeronBidiClient:
         if self._reader_task is not None:
             self._reader_task.cancel()
             self._reader_task = None
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
+            self._reconnect_task = None
         if ws is not None:
             await ws.close()
         self._fail_all(ConnectionError("AeronBidiClient closed"))
@@ -145,6 +161,9 @@ class AeronBidiClient:
     async def _read_loop(self, ws):
         try:
             async for raw in ws:
+                # Reset on data rather than on connecting, so a server that accepts and then drops
+                # connections is still backed off from.
+                self._reconnect_attempts = 0
                 try:
                     self._dispatch(json.loads(raw))
                 except Exception:
@@ -155,12 +174,42 @@ class AeronBidiClient:
             self._fail_all(e)
         finally:
             # The connection ended (drop or clean server close — the latter ends the async-for with
-            # no exception). Clear it so the next send reconnects, unless an explicit close() or a
+            # no exception). Clear it so that it is re-established, unless an explicit close() or a
             # newer connection has already replaced it.
             if self._ws is ws:
                 self._ws = None
                 self._reader_task = None
                 self._fail_all(ConnectionError("bidi connection closed"))
+                self._notify_status("Disconnected")
+                if self._reconnect_task is None or self._reconnect_task.done():
+                    self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+
+    async def _reconnect_loop(self):
+        """Re-establish a dropped connection while anything is subscribed: a subscriber that sends no
+        commands would otherwise never recover."""
+        while self._subs and self._ws is None and not self._closed:
+            delay = next_reconnect_delay_seconds(self._reconnect_attempts)
+            self._reconnect_attempts += 1
+            await asyncio.sleep(delay)
+            if self._subs:
+                try:
+                    await self.connect()
+                except Exception:
+                    pass  # retried on the next pass
+
+    def _notify_status(self, status):
+        for subs in list(self._subs.values()):
+            for sub in list(subs):
+                self._call(sub["on_status_change"], status)
+
+    @staticmethod
+    def _call(callback, *args):
+        if callback is None:
+            return
+        if asyncio.iscoroutinefunction(callback):
+            asyncio.create_task(callback(*args))
+        else:
+            callback(*args)
 
     def _dispatch(self, msg):
         msg_type = msg.get("type")
@@ -228,6 +277,8 @@ class AeronBidiClient:
         if not subs:
             return
         value = msg.get("value")
+        # Snapshot entries carry the id of the subscription that asked for them.
+        snapshot = any(sub["cid"] == cid for sub in subs)
         for sub in list(subs):
             on_message = sub["on_message"]
             if sub["counters"]:
@@ -237,6 +288,7 @@ class AeronBidiClient:
                     requestId=cid,
                     itemKey=msg.get("key"),
                     itemValue=(int(value) if value is not None else None),
+                    snapshot=snapshot,
                 )
             else:
                 event = CacheUpdateEvent(
@@ -245,11 +297,9 @@ class AeronBidiClient:
                     requestId=cid,
                     itemKey=msg.get("key"),
                     itemValue=(str(value) if value is not None else None),
+                    snapshot=snapshot,
                 )
-            if asyncio.iscoroutinefunction(on_message):
-                asyncio.create_task(on_message(event))
-            else:
-                on_message(event)
+            self._call(on_message, event)
 
     def _dispatch_error(self, cid, msg):
         err = BidiError(msg.get("status"), msg.get("message"))
@@ -293,20 +343,17 @@ class AeronBidiClient:
         :meth:`_send`) to avoid re-entering :meth:`connect`.
         """
         for cache_id, subs in list(self._subs.items()):
-            for sub in subs:
+            for sub in list(subs):
                 selector = {"cacheId": cache_id}
                 if sub.get("key") is not None:
                     selector["key"] = sub["key"]
                 if sub.get("mode") is not None:
                     selector["mode"] = sub["mode"]
-                try:
-                    await ws.send(json.dumps({
-                        "type": "subscribe", "correlationId": sub["cid"],
-                        "counters": sub["counters"], "sendSnapshot": sub.get("send_snapshot", False),
-                        "caches": [selector],
-                    }))
-                except Exception:
-                    pass
+                await ws.send(json.dumps({
+                    "type": "subscribe", "correlationId": sub["cid"],
+                    "counters": sub["counters"], "sendSnapshot": sub.get("send_snapshot", False),
+                    "caches": [selector],
+                }))
 
     async def _send(self, frame):
         await self.connect()
@@ -545,13 +592,27 @@ class AeronBidiClient:
 
     # ------------------------------------------------------------------ subscriptions
 
-    async def subscribe(self, cache_id, on_message, send_snapshot: bool = False, key=None, mode=None) -> BidiSubscription:
-        return await self._subscribe(cache_id, on_message, counters=False, send_snapshot=send_snapshot, key=key, mode=mode)
+    async def subscribe(self, cache_id, on_message, send_snapshot: bool = False, key=None, mode=None,
+                        on_status_change=None) -> BidiSubscription:
+        """
+        Subscribe to updates for a cache.
 
-    async def subscribe_counter(self, cache_id, on_message, send_snapshot: bool = False, key=None) -> BidiSubscription:
-        return await self._subscribe(cache_id, on_message, counters=True, send_snapshot=send_snapshot, key=key, mode=None)
+        ``on_status_change`` is given ``"Connected"`` on every connect and ``"Disconnected"`` when the
+        connection drops. A ``"Connected"`` after a ``"Disconnected"`` marks a gap: changes made in between
+        are not streamed, and with ``send_snapshot`` the events that follow with ``snapshot`` set are the
+        complete current contents, so a key missing from them was deleted.
+        """
+        return await self._subscribe(cache_id, on_message, counters=False, send_snapshot=send_snapshot, key=key, mode=mode,
+                                     on_status_change=on_status_change)
 
-    async def _subscribe(self, cache_id, on_message, counters, send_snapshot, key, mode) -> BidiSubscription:
+    async def subscribe_counter(self, cache_id, on_message, send_snapshot: bool = False, key=None,
+                                on_status_change=None) -> BidiSubscription:
+        """Subscribe to updates for a counter cache. See :meth:`subscribe` for ``on_status_change``."""
+        return await self._subscribe(cache_id, on_message, counters=True, send_snapshot=send_snapshot, key=key, mode=None,
+                                     on_status_change=on_status_change)
+
+    async def _subscribe(self, cache_id, on_message, counters, send_snapshot, key, mode,
+                         on_status_change) -> BidiSubscription:
         cid = str(uuid.uuid4())
         mode_str = None
         if mode is not None:
@@ -561,25 +622,36 @@ class AeronBidiClient:
             selector["key"] = key
         if mode_str is not None:
             selector["mode"] = mode_str
+        # Connect before registering, so that a reconnect's replay does not also send this subscription.
+        await self.connect()
+        ws = self._ws
+        self._call(on_status_change, "Connected")
         # Retain the subscribe parameters so the subscription can be replayed on reconnect.
         self._subs.setdefault(cache_id, []).append({
             "cid": cid, "on_message": on_message, "counters": counters,
             "send_snapshot": send_snapshot, "key": key, "mode": mode_str,
+            "on_status_change": on_status_change,
         })
         ack = asyncio.get_event_loop().create_future()
         self._sub_acks[cid] = ack
-        await self._send({
-            "type": "subscribe", "correlationId": cid, "counters": counters,
-            "sendSnapshot": send_snapshot, "caches": [selector],
-        })
         try:
+            await ws.send(json.dumps({
+                "type": "subscribe", "correlationId": cid, "counters": counters,
+                "sendSnapshot": send_snapshot, "caches": [selector],
+            }))
             await asyncio.wait_for(ack, self.request_timeout)
         except asyncio.TimeoutError:
             # Proceed without a confirmed ack; updates may still arrive.
+            pass
+        except BaseException:
+            # The caller gets no handle to close it with, so it must not outlive this call.
+            self._remove_subscription(cid, cache_id)
+            raise
+        finally:
             self._sub_acks.pop(cid, None)
         return BidiSubscription(self, cid, cache_id, counters)
 
-    async def _unsubscribe(self, correlation_id, cache_id, counters):
+    def _remove_subscription(self, correlation_id, cache_id):
         subs = self._subs.get(cache_id)
         if subs is not None:
             remaining = [s for s in subs if s["cid"] != correlation_id]
@@ -587,7 +659,12 @@ class AeronBidiClient:
                 self._subs[cache_id] = remaining
             else:
                 self._subs.pop(cache_id, None)
-        await self._send({
+
+    async def _unsubscribe(self, correlation_id, cache_id, counters):
+        self._remove_subscription(correlation_id, cache_id)
+        if self._ws is None:
+            return  # the server forgot it with the connection, and it will not be replayed
+        await self._ws.send(json.dumps({
             "type": "unsubscribe", "correlationId": str(uuid.uuid4()),
             "counters": counters, "cacheId": cache_id,
-        })
+        }))

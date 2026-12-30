@@ -6,6 +6,7 @@ public class CacheUpdateEvent {
     private String itemKey;
     private String itemValue;
     private String requestId;
+    private boolean snapshot;
 
     public String getCacheId() { return cacheId; }
     public void setCacheId(String cacheId) { this.cacheId = cacheId; }
@@ -17,4 +18,11 @@ public class CacheUpdateEvent {
     public void setItemValue(String itemValue) { this.itemValue = itemValue; }
     public String getRequestId() { return requestId; }
     public void setRequestId(String requestId) { this.requestId = requestId; }
+
+    /**
+     * Whether this is part of a hydration snapshot (existing contents being replayed) rather than a live
+     * change. Set by this client; not part of the wire format.
+     */
+    public boolean isSnapshot() { return snapshot; }
+    public void setSnapshot(boolean snapshot) { this.snapshot = snapshot; }
 }

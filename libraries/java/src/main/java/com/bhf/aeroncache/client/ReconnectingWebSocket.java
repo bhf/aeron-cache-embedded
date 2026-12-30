@@ -5,11 +5,13 @@ import java.net.http.HttpClient;
 import java.net.http.WebSocket;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 public class ReconnectingWebSocket {
     /** Smallest reconnect delay; the full-jitter window starts here and doubles each failed attempt. */
@@ -22,14 +24,22 @@ public class ReconnectingWebSocket {
     private final WebSocket.Listener listener;
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
-    // Consecutive failed (re)connect attempts, driving the backoff window; reset to 0 once a socket opens.
+    // Consecutive failed (re)connect attempts, driving the backoff window; reset to 0 once data arrives.
     private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
-    private WebSocket webSocket;
+    private final Consumer<ConnectionState> onState;
+    private volatile WebSocket webSocket;
 
     public ReconnectingWebSocket(HttpClient httpClient, URI uri, WebSocket.Listener listener) {
+        this(httpClient, uri, listener, state -> { });
+    }
+
+    /** @param onState told of each connect and involuntary disconnect; see {@link ConnectionState}. */
+    public ReconnectingWebSocket(HttpClient httpClient, URI uri, WebSocket.Listener listener,
+                                 Consumer<ConnectionState> onState) {
         this.httpClient = httpClient;
         this.uri = uri;
         this.listener = listener;
+        this.onState = onState;
         connect();
     }
 
@@ -43,14 +53,28 @@ public class ReconnectingWebSocket {
                         scheduleReconnect();
                     } else {
                         this.webSocket = ws;
+                        // Closed while dialling: close() did not see this socket, so it is ours to end.
+                        if (isClosed.get()) {
+                            ws.abort();
+                        }
                     }
                 });
     }
 
     private void scheduleReconnect() {
         if (isClosed.get()) return;
-        scheduler.schedule(this::connect, nextBackoffMillis(reconnectAttempts.getAndIncrement()),
-                TimeUnit.MILLISECONDS);
+        try {
+            scheduler.schedule(this::connect, nextBackoffMillis(reconnectAttempts.getAndIncrement()),
+                    TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            // close() won the race; nothing to reconnect.
+        }
+    }
+
+    private void onDropped() {
+        if (isClosed.get()) return;
+        onState.accept(ConnectionState.DISCONNECTED);
+        scheduleReconnect();
     }
 
     /**
@@ -74,12 +98,15 @@ public class ReconnectingWebSocket {
     private class InternalListener implements WebSocket.Listener {
         @Override
         public void onOpen(WebSocket webSocket) {
-            reconnectAttempts.set(0);
+            onState.accept(ConnectionState.CONNECTED);
             listener.onOpen(webSocket);
         }
 
         @Override
         public java.util.concurrent.CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+            // Reset on data rather than on connecting, so a server that accepts and then drops connections
+            // is still backed off from.
+            reconnectAttempts.set(0);
             return listener.onText(webSocket, data, last);
         }
 
@@ -101,13 +128,13 @@ public class ReconnectingWebSocket {
         @Override
         public void onError(WebSocket webSocket, Throwable error) {
             listener.onError(webSocket, error);
-            scheduleReconnect();
+            onDropped();
         }
 
         @Override
         public java.util.concurrent.CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
             listener.onClose(webSocket, statusCode, reason);
-            scheduleReconnect();
+            onDropped();
             return null;
         }
     }

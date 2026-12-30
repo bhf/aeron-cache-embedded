@@ -64,7 +64,7 @@ public class EmbeddedObjectCacheTest {
     @SuppressWarnings("unchecked")
     private Consumer<CacheUpdateEvent> subscribeAndCaptureListener() {
         ArgumentCaptor<Consumer<CacheUpdateEvent>> captor = ArgumentCaptor.forClass(Consumer.class);
-        when(mockTransport.subscribeCacheUpdates(eq("test-cache"), anyBoolean(), captor.capture()))
+        when(mockTransport.subscribeCacheUpdates(eq("test-cache"), anyBoolean(), captor.capture(), any()))
                 .thenReturn(() -> {});
         cache.subscribe((Consumer<CacheUpdateEvent>) null);
         return captor.getValue();
@@ -157,7 +157,7 @@ public class EmbeddedObjectCacheTest {
     @SuppressWarnings("unchecked")
     public void testListenerStillReceivesEvent() {
         ArgumentCaptor<Consumer<CacheUpdateEvent>> captor = ArgumentCaptor.forClass(Consumer.class);
-        when(mockTransport.subscribeCacheUpdates(eq("test-cache"), anyBoolean(), captor.capture()))
+        when(mockTransport.subscribeCacheUpdates(eq("test-cache"), anyBoolean(), captor.capture(), any()))
                 .thenReturn(() -> {});
         boolean[] seen = {false};
         cache.subscribe(e -> seen[0] = true);

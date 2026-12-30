@@ -7,6 +7,12 @@ use url::Url;
 // Full-jitter exponential backoff shared by the reconnect loops (WS reader + Aeron gateway monitor).
 mod backoff;
 
+// Local contents of the embedded caches, and their recovery after a reconnect.
+mod mirror;
+
+// Decoding of the one-directional WebSocket subscription stream.
+mod ws_stream;
+
 pub mod embedded_cache;
 pub use embedded_cache::EmbeddedAeronCache;
 
@@ -30,7 +36,7 @@ pub use bidi::{AeronBidiClient, BidiSubscription, StatEntry};
 
 // Transport-neutral abstraction + embedded caches that work over HTTP+WS or Aeron.
 pub mod transport;
-pub use transport::{CacheSubscription, CacheTransport};
+pub use transport::{CacheSubscription, CacheTransport, ConnectionState};
 
 pub mod unified_cache;
 pub use unified_cache::{EmbeddedCache, EmbeddedCounters, EmbeddedObjects};
@@ -142,6 +148,10 @@ pub struct CacheUpdateEvent {
     pub item_value: Option<String>,
     #[serde(rename = "requestId")]
     pub request_id: String,
+    /// Whether this is part of a hydration snapshot (existing contents being replayed) rather than a
+    /// live change. Set by this client; not part of the wire format.
+    #[serde(default)]
+    pub snapshot: bool,
 }
 
 // --- Counters ---
@@ -168,6 +178,10 @@ pub struct CounterUpdateEvent {
     pub item_value: Option<i64>,
     #[serde(rename = "requestId")]
     pub request_id: String,
+    /// Whether this is part of a hydration snapshot (existing contents being replayed) rather than a
+    /// live change. Set by this client; not part of the wire format.
+    #[serde(default)]
+    pub snapshot: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -999,15 +1013,7 @@ impl AeronCacheClient {
     /// * `mode` — optional subscription mode, `"full"` (default, emits `ADD_ITEM` events) or
     ///   `"patch"` (emits `PATCH_ITEM` events carrying only changed fields). Cache-only.
     pub fn subscribe_filtered(&self, cache_ids: &str, hydrate: bool, keys: Option<&str>, mode: Option<&str>) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>, Box<dyn Error>> {
-        let prefix = if hydrate {
-            if cache_ids.contains(',') { "/api/ws/v1/caches/hydrate" } else { "/api/ws/v1/cache/hydrate" }
-        } else {
-            if cache_ids.contains(',') { "/api/ws/v1/caches" } else { "/api/ws/v1/cache" }
-        };
-
-        let url = format!("{}/{}", self.ws_url.trim_end_matches('/'), prefix.trim_start_matches('/'));
-        let final_url = format!("{}/{}{}", url, cache_ids, ws_query(keys, mode));
-        let (socket, _) = connect(Url::parse(&final_url)?)?;
+        let (socket, _) = connect(self.subscription_url(cache_ids, hydrate, keys, mode)?)?;
         Ok(socket)
     }
 
@@ -1024,16 +1030,26 @@ impl AeronCacheClient {
     /// * `keys` — optional comma-separated key filter(s); each token is `cacheId:key` or a bare
     ///   `key`. (Patch `mode` is cache-only and is not supported for counter subscriptions.)
     pub fn subscribe_counter_filtered(&self, cache_ids: &str, hydrate: bool, keys: Option<&str>) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>, Box<dyn Error>> {
-        let prefix = if hydrate {
-            if cache_ids.contains(',') { "/api/ws/v1/counters/hydrate" } else { "/api/ws/v1/counter/hydrate" }
-        } else {
-            if cache_ids.contains(',') { "/api/ws/v1/counters" } else { "/api/ws/v1/counter" }
-        };
-
-        let url = format!("{}/{}", self.ws_url.trim_end_matches('/'), prefix.trim_start_matches('/'));
-        let final_url = format!("{}/{}{}", url, cache_ids, ws_query(keys, None));
-        let (socket, _) = connect(Url::parse(&final_url)?)?;
+        let (socket, _) = connect(self.subscription_counter_url(cache_ids, hydrate, keys)?)?;
         Ok(socket)
+    }
+
+    /// The endpoint for a cache subscription. Reconnects use it too, so a replacement connection asks
+    /// for the same hydration, key filters and mode as the original.
+    pub(crate) fn subscription_url(&self, cache_ids: &str, hydrate: bool, keys: Option<&str>, mode: Option<&str>) -> Result<Url, Box<dyn Error>> {
+        self.stream_url("cache", cache_ids, hydrate, &ws_query(keys, mode))
+    }
+
+    /// The counter-cache equivalent of [`Self::subscription_url`].
+    pub(crate) fn subscription_counter_url(&self, cache_ids: &str, hydrate: bool, keys: Option<&str>) -> Result<Url, Box<dyn Error>> {
+        self.stream_url("counter", cache_ids, hydrate, &ws_query(keys, None))
+    }
+
+    fn stream_url(&self, resource: &str, cache_ids: &str, hydrate: bool, query: &str) -> Result<Url, Box<dyn Error>> {
+        let base = self.ws_url.trim_end_matches('/');
+        let plural = if cache_ids.contains(',') { "s" } else { "" };
+        let hydrate = if hydrate { "/hydrate" } else { "" };
+        Ok(Url::parse(&format!("{base}/api/ws/v1/{resource}{plural}{hydrate}/{cache_ids}{query}"))?)
     }
 }
 
