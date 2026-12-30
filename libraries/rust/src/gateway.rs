@@ -1122,7 +1122,7 @@ fn supervise(
     let mut backoff = crate::backoff::FullJitterBackoff::new(RECONNECT_BACKOFF_BASE, RECONNECT_BACKOFF_CAP);
     let mut next_action_at = Instant::now();
     while running.load(Ordering::Acquire) {
-        let _ = assembler.poll(
+        let polled = assembler.poll(
             &subscription,
             &mut shared_ctx,
             |shared: &mut Arc<Shared>, buf: &[u8], _hdr| {
@@ -1194,7 +1194,11 @@ fn supervise(
             }
         }
 
-        std::thread::sleep(Duration::from_millis(1));
+        // Rest only when there was nothing to read (or the poll failed), so that a backlog is read as
+        // fast as possible.
+        if !matches!(polled, Ok(fragments) if fragments > 0) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
