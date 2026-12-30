@@ -47,9 +47,6 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAGMENT_LIMIT: usize = 16;
 /// How often the poll thread checks connection health and, while reconnecting, warms up the gateway.
 const CONNECTION_HEALTH_INTERVAL: Duration = Duration::from_millis(250);
-/// How long the connection must stay down before the poll thread rebuilds the publication/subscription.
-/// A short blip that Aeron re-forms on its own recovers without a rebuild.
-const RECONNECT_GRACE: Duration = Duration::from_millis(500);
 /// Smallest gap between reconnect actions (warmup probe / rebuild attempt); doubles each attempt.
 const RECONNECT_BACKOFF_BASE: Duration = Duration::from_millis(250);
 /// Upper bound on that gap, so backoff plateaus instead of growing without limit.
@@ -320,9 +317,10 @@ enum ConnState {
     AwaitingInitial,
     /// Request publication and response subscription both connected.
     Connected,
-    /// Connection lost at the given instant; waiting out [`RECONNECT_GRACE`] before rebuilding, in
-    /// case Aeron re-forms the images on its own.
-    LostGrace(Instant),
+    /// Connection lost; rebuilding the publication/subscription, even if the old ones recover. A gateway
+    /// that did not notice the loss still has the old session's subscriptions, so subscribing again on it
+    /// would deliver every update twice.
+    Lost,
     /// Publication/subscription rebuilt; awaiting the response channel to re-form.
     Rebuilt,
 }
@@ -1146,19 +1144,11 @@ fn supervise(
                 ConnState::Connected => {
                     shared.fail_all("gateway connection lost; reconnecting");
                     shared.notify_state(ConnectionState::Disconnected);
-                    ConnState::LostGrace(Instant::now())
+                    ConnState::Lost
                 }
-                ConnState::LostGrace(_) if fully => {
-                    shared.notify_state(ConnectionState::Connected);
-                    resubscribe_all(&publication, &shared);
-                    backoff.reset();
-                    ConnState::Connected
-                }
-                // Grace elapsed: rebuild, but only once the backoff gate opens so repeated rebuilds
-                // stay spread out under sustained failure.
-                ConnState::LostGrace(since)
-                    if since.elapsed() >= RECONNECT_GRACE && Instant::now() >= next_action_at =>
-                {
+                // Rebuild only once the backoff gate opens, so repeated rebuilds stay spread out under
+                // sustained failure.
+                ConnState::Lost if Instant::now() >= next_action_at => {
                     next_action_at = Instant::now() + backoff.next_delay();
                     shared.received_any.store(false, Ordering::Release);
                     match build_connection(aeron, media, request_endpoint, request_stream_id,
@@ -1172,10 +1162,10 @@ fn supervise(
                                 .expect("failed to create fragment assembler");
                             ConnState::Rebuilt
                         }
-                        Err(_) => ConnState::LostGrace(since), // retry once the backoff gate reopens
+                        Err(_) => ConnState::Lost, // retry once the backoff gate reopens
                     }
                 }
-                ConnState::LostGrace(since) => ConnState::LostGrace(since),
+                ConnState::Lost => ConnState::Lost,
                 ConnState::Rebuilt if fully => {
                     shared.notify_state(ConnectionState::Connected);
                     resubscribe_all(&publication, &shared);
@@ -1887,5 +1877,76 @@ mod tests {
         supervise(&aeron, TransportMedia::Ipc, None, 2, None, 1, responses, requests, shared, running);
         let (received, elapsed) = gateway.join().unwrap();
         assert_eq!(received, UPDATES, "in {elapsed:?}");
+    }
+
+    /// The gateway may still have the subscriptions of a connection that was lost and comes back, so
+    /// they must be made again on a new session.
+    #[test]
+    fn resubscribes_on_a_new_session() {
+        let driver = rusteron_media_driver::testing::EmbeddedDriver::launch().unwrap();
+        let break_connection = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+
+        // A gateway that responds to each session, and returns the sessions that subscribed.
+        let gateway = std::thread::spawn({
+            let (dir, break_connection, running) =
+                (driver.dir().to_string(), break_connection.clone(), running.clone());
+            move || {
+                let ctx = AeronContext::new().unwrap();
+                ctx.set_dir(&cformat!("{dir}")).unwrap();
+                let aeron = Aeron::new(&ctx).unwrap();
+                aeron.start().unwrap();
+                let requests = aeron
+                    .async_add_subscription(&cformat!("aeron:ipc"), DEFAULT_REQUEST_STREAM_ID, Handlers::NONE, Handlers::NONE)
+                    .unwrap().poll_blocking(Duration::from_secs(5)).unwrap();
+                let mut responses = HashMap::new();
+                let mut assembler = AeronFragmentClosureAssembler::new().unwrap();
+                let mut subscribed = Vec::new();
+                while running.load(Ordering::Acquire) {
+                    let mut received = Vec::new();
+                    assembler.poll(&requests, &mut received, |received: &mut Vec<(i32, u16)>, frame: &[u8], header| {
+                        let session = header.get_values().unwrap().frame().session_id();
+                        received.push((session, decode_header(frame).template_id()));
+                    }, FRAGMENT_LIMIT).unwrap();
+                    if break_connection.swap(false, Ordering::AcqRel) {
+                        // The next request on the same session brings it back.
+                        responses.clear();
+                    }
+                    for (session, template_id) in received {
+                        responses.entry(session).or_insert_with(|| {
+                            let id = requests.image_by_session_id(session).unwrap().get_constants().unwrap().correlation_id();
+                            let channel = format!("aeron:ipc?control-mode=response|response-correlation-id={id}");
+                            aeron.async_add_publication(&cformat!("{channel}"), DEFAULT_RESPONSE_STREAM_ID)
+                                .unwrap().poll_blocking(Duration::from_secs(5)).unwrap()
+                        });
+                        if template_id == gateway_subscribe_codec::SBE_TEMPLATE_ID {
+                            subscribed.push(session);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                subscribed
+            }
+        });
+
+        let client = AeronGatewayClient::connect_ipc(driver.dir()).unwrap()
+            .with_request_timeout(Duration::from_millis(500));
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let seen = states.clone();
+        let on_state = Arc::new(move |state| seen.lock().unwrap().push(state));
+        let _subscription = client.subscribe_observed("cache", false, None, None, |_| {}, on_state).unwrap();
+        std::thread::sleep(CONNECTION_HEALTH_INTERVAL * 3);
+        break_connection.store(true, Ordering::Release);
+        let start = Instant::now();
+        while states.lock().unwrap().len() < 3 && start.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        running.store(false, Ordering::Release);
+        let subscribed = gateway.join().unwrap();
+        use ConnectionState::{Connected, Disconnected};
+        assert_eq!(*states.lock().unwrap(), [Connected, Disconnected, Connected]);
+        assert_eq!(subscribed.len(), 2, "{subscribed:?}");
+        assert_ne!(subscribed[0], subscribed[1]);
     }
 }
