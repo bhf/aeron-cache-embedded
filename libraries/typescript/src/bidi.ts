@@ -35,6 +35,7 @@ import {
     BulkCacheOpsResponse,
     CacheOperationResponse
 } from './models';
+import { ConnectionStatus, nextReconnectDelayMs } from './reconnect';
 
 /**
  * Pause before replaying subscriptions onto a freshly reconnected socket. An involuntary drop is
@@ -132,12 +133,15 @@ interface Listener {
     // Original subscribe parameters, retained so the subscription can be replayed on reconnect.
     sendSnapshot: boolean;
     selector: any;
+    onStatusChange?: (status: ConnectionStatus) => void;
 }
 
 interface SubscribeOpts {
     sendSnapshot?: boolean;
     key?: string;
     mode?: SubscriptionMode;
+    /** Told of each connect and involuntary disconnect; see {@link ConnectionStatus}. */
+    onStatusChange?: (status: ConnectionStatus) => void;
 }
 
 function uuid(): string {
@@ -157,7 +161,12 @@ export class AeronBidiClient {
     private readonly wsUrl: string;
     private readonly requestTimeout: number;
     private ws: WebSocket | null = null;
+    // Resolves once connected with subscriptions replayed; null when there is no connection or attempt.
     private connectPromise: Promise<void> | null = null;
+    private abortConnect: ((err: Error) => void) | null = null;
+    private reconnectTimer: any = null;
+    // Consecutive reconnects without receiving data, driving the backoff window.
+    private reconnectAttempts = 0;
 
     // correlationId -> single-response command
     private readonly pending = new Map<string, Pending>();
@@ -183,32 +192,35 @@ export class AeronBidiClient {
     // ------------------------------------------------------------------ lifecycle
 
     async connect(): Promise<void> {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            return;
-        }
         if (this.connectPromise) {
             return this.connectPromise;
         }
         this.connectPromise = new Promise<void>((resolve, reject) => {
-            let settled = false;
             const ws = new WebSocket(`${this.wsUrl}/api/ws/v1/bidi`);
+            let opened = false;
             this.ws = ws;
+            this.abortConnect = reject;
             ws.onopen = () => {
-                settled = true;
-                // On a reconnect, re-establish every active subscription before unblocking senders so
-                // streaming resumes. On the first connect `subs` is empty, so skip straight to resolve.
+                opened = true;
+                this.notifyStatus('Connected');
+                // Senders wait for this promise, so nothing gets ahead of the replay.
                 if (this.subs.size > 0) {
                     // Let the server reap the dropped connection's subscriptions before replaying,
                     // otherwise its late teardown clobbers the fresh registration (see the constant).
                     setTimeout(() => {
-                        this.resubscribeAll(ws);
-                        resolve();
+                        if (this.ws === ws) {
+                            this.resubscribeAll(ws);
+                            resolve();
+                        }
                     }, RESUBSCRIBE_SETTLE_MS);
                 } else {
                     resolve();
                 }
             };
             ws.onmessage = (event: MessageEvent) => {
+                // Reset on data rather than on connecting, so a server that accepts and then drops connections
+                // is still backed off from.
+                this.reconnectAttempts = 0;
                 let msg: any;
                 try {
                     msg = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data));
@@ -221,30 +233,63 @@ export class AeronBidiClient {
                     // never let a handler error break the read loop
                 }
             };
-            ws.onerror = (err: any) => {
-                if (!settled) {
-                    settled = true;
-                    this.connectPromise = null;
-                    reject(new Error('AeronBidiClient failed to connect'));
-                }
-            };
             ws.onclose = () => {
                 this.ws = null;
                 this.connectPromise = null;
+                // No effect if already connected.
+                reject(new Error('AeronBidiClient failed to connect'));
                 this.failAll(new Error('AeronBidiClient connection closed'));
+                if (opened) {
+                    this.notifyStatus('Disconnected');
+                }
+                this.scheduleReconnect();
             };
         });
+        // A failure is reported to whoever is waiting to send, which may be nobody.
+        this.connectPromise.catch(() => undefined);
         return this.connectPromise;
+    }
+
+    /**
+     * Re-establish a dropped connection while anything is subscribed: a subscriber that sends no commands
+     * would otherwise never recover. A failed attempt schedules the next from its own close event.
+     */
+    private scheduleReconnect(): void {
+        if (this.reconnectTimer || this.subs.size === 0) {
+            return;
+        }
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            if (this.subs.size > 0) {
+                this.connect().catch(() => undefined);
+            }
+        }, nextReconnectDelayMs(this.reconnectAttempts++));
+    }
+
+    private notifyStatus(status: ConnectionStatus): void {
+        for (const sub of [...this.subs.values()].flat()) {
+            try {
+                sub.onStatusChange?.(status);
+            } catch {
+                // never let a handler error break connection handling
+            }
+        }
     }
 
     async close(): Promise<void> {
         const ws = this.ws;
         this.ws = null;
         this.connectPromise = null;
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
         if (ws) {
-            ws.onclose = null as any;
+            ws.onopen = null;
+            ws.onclose = null;
             ws.close();
         }
+        this.abortConnect?.(new Error('AeronBidiClient closed'));
         this.failAll(new Error('AeronBidiClient closed'));
     }
 
@@ -362,6 +407,8 @@ export class AeronBidiClient {
             return;
         }
         const value = msg.value;
+        // Snapshot entries carry the id of the subscription that asked for them.
+        const snapshot = listeners.some((sub) => sub.cid === cid);
         for (const sub of [...listeners]) {
             if (sub.counters) {
                 const ev: CounterUpdateEvent = {
@@ -369,7 +416,8 @@ export class AeronBidiClient {
                     eventType: msg.eventType,
                     requestId: cid,
                     itemKey: msg.key,
-                    itemValue: value == null ? undefined : Number(value)
+                    itemValue: value == null ? undefined : Number(value),
+                    snapshot
                 };
                 sub.onMessage(ev);
             } else {
@@ -378,7 +426,8 @@ export class AeronBidiClient {
                     eventType: msg.eventType,
                     requestId: cid,
                     itemKey: msg.key,
-                    itemValue: value == null ? undefined : String(value)
+                    itemValue: value == null ? undefined : String(value),
+                    snapshot
                 };
                 sub.onMessage(ev);
             }
@@ -497,6 +546,15 @@ export class AeronBidiClient {
         this.ws!.send(JSON.stringify(frame));
     }
 
+    /**
+     * Send a frame whose reply settles `reply`. If the send fails the caller gets that error and never awaits
+     * `reply`, so its own later rejection is marked handled; Node would otherwise exit on it.
+     */
+    private async sendExpectingReply(reply: Promise<unknown>, frame: any): Promise<void> {
+        reply.catch(() => undefined);
+        await this.send(frame);
+    }
+
     private async command(
         op: WsOp,
         cacheId: string | null = null,
@@ -513,7 +571,7 @@ export class AeronBidiClient {
             }, this.requestTimeout);
             this.pending.set(cid, { resolve, reject, timer });
         });
-        await this.send({ type: 'command', correlationId: cid, op, cacheId, key, value, ttl, counterValue });
+        await this.sendExpectingReply(promise, { type: 'command', correlationId: cid, op, cacheId, key, value, ttl, counterValue });
         return promise;
     }
 
@@ -528,7 +586,7 @@ export class AeronBidiClient {
             const acc: BatchAcc = { items: {}, stats: [], timers: [], cacheId, status: null, hash: 0, resolve, reject, timer };
             map.set(cid, acc);
         });
-        await this.send({ type: 'command', correlationId: cid, op, cacheId, key: null, value: null, ttl: 0, counterValue: 0 });
+        await this.sendExpectingReply(promise, { type: 'command', correlationId: cid, op, cacheId, key: null, value: null, ttl: 0, counterValue: 0 });
         return promise;
     }
 
@@ -542,7 +600,7 @@ export class AeronBidiClient {
             const acc: BulkAcc = { operations: [], resolve, reject, timer };
             this.bulkBatches.set(cid, acc);
         });
-        await this.send({ type: 'bulk', correlationId: cid, operations });
+        await this.sendExpectingReply(promise, { type: 'bulk', correlationId: cid, operations });
         return promise;
     }
 
@@ -783,7 +841,7 @@ export class AeronBidiClient {
         onEvent: (ev: CounterUpdateEvent) => void,
         opts: SubscribeOpts = {}
     ): Promise<BidiSubscription> {
-        return this.doSubscribe(cacheId, onEvent, true, { sendSnapshot: opts.sendSnapshot, key: opts.key });
+        return this.doSubscribe(cacheId, onEvent, true, { sendSnapshot: opts.sendSnapshot, key: opts.key, onStatusChange: opts.onStatusChange });
     }
 
     private async doSubscribe(
@@ -800,8 +858,14 @@ export class AeronBidiClient {
         if (opts.mode != null) {
             selector.mode = String(opts.mode).toUpperCase();
         }
+        // Connect before registering, so that a reconnect's replay does not also send this subscription.
+        await this.connect();
+        opts.onStatusChange?.('Connected');
         const listeners = this.subs.get(cacheId) ?? [];
-        listeners.push({ cid, onMessage: onEvent, counters, sendSnapshot: opts.sendSnapshot ?? false, selector });
+        listeners.push({
+            cid, onMessage: onEvent, counters, sendSnapshot: opts.sendSnapshot ?? false, selector,
+            onStatusChange: opts.onStatusChange
+        });
         this.subs.set(cacheId, listeners);
 
         const ackPromise = new Promise<string[]>((resolve, reject) => {
@@ -812,17 +876,17 @@ export class AeronBidiClient {
             }, this.requestTimeout);
             this.subAcks.set(cid, { resolve, reject, timer });
         });
-        await this.send({
-            type: 'subscribe',
-            correlationId: cid,
-            counters,
-            sendSnapshot: opts.sendSnapshot ?? false,
-            caches: [selector]
-        });
         try {
+            this.ws!.send(JSON.stringify({
+                type: 'subscribe',
+                correlationId: cid,
+                counters,
+                sendSnapshot: opts.sendSnapshot ?? false,
+                caches: [selector]
+            }));
             await ackPromise;
         } catch {
-            // best-effort ack; ignore rejection and keep the subscription active
+            // Best-effort: keep the subscription active. If the connection dropped, a reconnect replays it.
         }
 
         const unsubscribe = () => this.unsubscribe(cid, cacheId, counters);
@@ -845,6 +909,9 @@ export class AeronBidiClient {
                 this.subs.delete(cacheId);
             }
         }
-        await this.send({ type: 'unsubscribe', correlationId: uuid(), counters, cacheId });
+        if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({ type: 'unsubscribe', correlationId: uuid(), counters, cacheId }));
+        }
+        // Otherwise the server forgot it with the connection, and it will not be replayed.
     }
 }

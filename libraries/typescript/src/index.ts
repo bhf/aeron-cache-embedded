@@ -22,7 +22,9 @@ import {
     GetTimersResponse,
     GetCacheHashResponse
 } from './models';
+import { ConnectionStatus, nextReconnectDelayMs } from './reconnect';
 
+export type { ConnectionStatus } from './reconnect';
 export { EmbeddedAeronCache };
 export { EmbeddedCounterCache };
 export { EmbeddedObjectCache };
@@ -30,21 +32,6 @@ export type { JsonObject } from './embedded_object_cache';
 export { AeronBidiClient, BidiError } from './bidi';
 export type { BidiSubscription, WsOp, SubscriptionMode } from './bidi';
 export * from './models';
-
-/** Smallest reconnect delay; the full-jitter window starts here and doubles each failed attempt. */
-const RECONNECT_BASE_MS = 500;
-/** Upper bound on the reconnect delay, so backoff plateaus instead of growing without limit. */
-const RECONNECT_CAP_MS = 30_000;
-
-/**
- * Full-jitter capped exponential backoff: a uniform random delay in [0, min(cap, base*2^attempt)].
- * The cap bounds the wait; the randomness decorrelates many clients that lost the same server at once,
- * so they do not all reconnect on the same tick and re-storm it.
- */
-function nextReconnectDelayMs(attempt: number): number {
-    const window = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** Math.min(attempt, 20));
-    return Math.floor(Math.random() * (window + 1));
-}
 
 export class AeronCacheClient {
     private baseUrl: string;
@@ -324,7 +311,7 @@ export class AeronCacheClient {
         cacheIds: string,
         onMessage: (data: CacheUpdateEvent) => void,
         onError?: (err: any) => void,
-        onStatusChange?: (status: 'Connected' | 'Disconnected') => void,
+        onStatusChange?: (status: ConnectionStatus) => void,
         hydrate: boolean = false,
         keys?: string,
         mode?: 'full' | 'patch'
@@ -345,7 +332,7 @@ export class AeronCacheClient {
         cacheIds: string,
         onMessage: (data: CounterUpdateEvent) => void,
         onError?: (err: any) => void,
-        onStatusChange?: (status: 'Connected' | 'Disconnected') => void,
+        onStatusChange?: (status: ConnectionStatus) => void,
         hydrate: boolean = false,
         keys?: string
     ): { close: () => void } {
@@ -356,16 +343,16 @@ export class AeronCacheClient {
         return this.openSocket<CounterUpdateEvent>(`${prefix}/${cacheIds}${query}`, onMessage, onError, onStatusChange);
     }
 
-    private openSocket<T>(
+    private openSocket<T extends { requestId: string; snapshot?: boolean }>(
         path: string,
         onMessage: (data: T) => void,
         onError?: (err: any) => void,
-        onStatusChange?: (status: 'Connected' | 'Disconnected') => void
+        onStatusChange?: (status: ConnectionStatus) => void
     ): { close: () => void } {
         let ws: WebSocket | null = null;
         let isClosed = false;
         let reconnectTimeout: any = null;
-        // Consecutive failed reconnects, driving the backoff window; reset to 0 once a socket opens.
+        // Consecutive failed reconnects, driving the backoff window; reset to 0 once data arrives.
         let reconnectAttempts = 0;
         const wsUrl = `${this.wsUrl.replace(/\/$/, '')}${path}`;
 
@@ -374,15 +361,27 @@ export class AeronCacheClient {
 
             ws = new WebSocket(wsUrl);
 
+            // Announced by the server's acknowledgement at the start of each connection.
+            let subscriptionId: string | undefined;
+
             ws.onopen = () => {
-                reconnectAttempts = 0;
                 if (onStatusChange) onStatusChange('Connected');
             };
 
             ws.onmessage = (event) => {
+                // Reset on data rather than on connecting, so a server that accepts and then drops connections
+                // is still backed off from.
+                reconnectAttempts = 0;
                 try {
-                    const data = JSON.parse(event.data) as T;
-                    onMessage(data);
+                    const data = JSON.parse(event.data);
+                    if (data.type === 'subscribed') {
+                        subscriptionId = data.requestId;
+                        return;
+                    }
+                    // Snapshot entries carry the subscription's own id; live updates carry the id of the
+                    // request that caused them.
+                    data.snapshot = subscriptionId !== undefined && data.requestId === subscriptionId;
+                    onMessage(data as T);
                 } catch (e) {
                     if (onError) onError(e);
                 }
