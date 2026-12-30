@@ -22,6 +22,7 @@ public class EmbeddedCounterCache {
     private final AeronCacheClient httpClient;
     private final String cacheId;
     private final Map<String, Long> localCache = new ConcurrentHashMap<>();
+    private final SnapshotResync resync = new SnapshotResync(localCache);
 
     public EmbeddedCounterCache(AeronCacheClient client, String cacheId) {
         this.transport = client;
@@ -120,12 +121,21 @@ public class EmbeddedCounterCache {
     }
 
     public AutoCloseable subscribe(Consumer<CounterUpdateEvent> listener, boolean hydrate) {
+        return subscribe(listener, hydrate, state -> { });
+    }
+
+    /**
+     * As {@link #subscribe(Consumer, boolean)}, also reporting connection changes to {@code onState}.
+     *
+     * @see ConnectionState
+     */
+    public AutoCloseable subscribe(Consumer<CounterUpdateEvent> listener, boolean hydrate, Consumer<ConnectionState> onState) {
         return transport.subscribeCounterUpdates(cacheId, hydrate, event -> {
             updateLocalCache(event);
             if (listener != null) {
                 listener.accept(event);
             }
-        });
+        }, resyncOnReconnect(hydrate).andThen(onState));
     }
 
     // --- WebSocket-listener subscription (HTTP transport only, retained for compatibility) ---
@@ -141,16 +151,22 @@ public class EmbeddedCounterCache {
                             + "use subscribe(Consumer<CounterUpdateEvent>) with the Aeron transport.");
         }
         subscriber.setInternalUpdater(this::updateLocalCache);
-        return httpClient.subscribeCounter(cacheId, hydrate, subscriber);
+        return httpClient.subscribeCounter(cacheId, hydrate, null, subscriber, resyncOnReconnect(hydrate));
+    }
+
+    private Consumer<ConnectionState> resyncOnReconnect(boolean hydrate) {
+        return ConnectionState.onReconnect(() -> resync.onReconnect(hydrate));
     }
 
     private void updateLocalCache(CounterUpdateEvent event) {
+        resync.beforeUpdate(event.isSnapshot());
         String eventType = event.getEventType();
         String key = event.getItemKey();
         Long value = event.getItemValue();
 
         if ("ADD_ITEM".equals(eventType)) {
             if (key != null && value != null) {
+                resync.confirm(key);
                 localCache.put(key, value);
             }
         } else if ("REMOVE_ITEM".equals(eventType)) {

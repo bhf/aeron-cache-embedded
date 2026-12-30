@@ -1,6 +1,7 @@
 package com.bhf.aeroncache.client.gateway;
 
 import com.bhf.aeroncache.client.CacheTransport;
+import com.bhf.aeroncache.client.ConnectionState;
 import com.bhf.aeroncache.gateway.messages.OperationStatus;
 import com.bhf.aeroncache.gateway.messages.SubscriptionMode;
 import com.bhf.aeroncache.gateway.messages.UpdateEventType;
@@ -653,9 +654,16 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
      */
     public GatewaySubscription subscribe(String cacheId, boolean sendSnapshot, SubscriptionMode mode, String key,
                                          Consumer<CacheUpdateEvent> listener) {
+        return subscribe(cacheId, sendSnapshot, mode, key, listener, state -> { });
+    }
+
+    /** @param onState told of each connect and disconnect; see {@link ConnectionState}. */
+    public GatewaySubscription subscribe(String cacheId, boolean sendSnapshot, SubscriptionMode mode, String key,
+                                         Consumer<CacheUpdateEvent> listener, Consumer<ConnectionState> onState) {
+        onState.accept(ConnectionState.CONNECTED);
         cacheListeners.computeIfAbsent(cacheId, k -> new CopyOnWriteArrayList<>()).add(listener);
         final String cid = UUID.randomUUID().toString();
-        final SubRegistration registration = new SubRegistration(cid, cacheId, false, sendSnapshot, mode, key);
+        final SubRegistration registration = new SubRegistration(cid, cacheId, false, sendSnapshot, mode, key, onState);
         subscriptions.add(registration);
         final CompletableFuture<Void> ack = new CompletableFuture<>();
         pendingSubscribeAcks.put(cid, ack);
@@ -679,9 +687,16 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
     }
 
     public GatewaySubscription subscribeCounter(String cacheId, boolean sendSnapshot, Consumer<CounterUpdateEvent> listener) {
+        return subscribeCounter(cacheId, sendSnapshot, listener, state -> { });
+    }
+
+    /** @param onState told of each connect and disconnect; see {@link ConnectionState}. */
+    public GatewaySubscription subscribeCounter(String cacheId, boolean sendSnapshot, Consumer<CounterUpdateEvent> listener,
+                                                Consumer<ConnectionState> onState) {
+        onState.accept(ConnectionState.CONNECTED);
         counterListeners.computeIfAbsent(cacheId, k -> new CopyOnWriteArrayList<>()).add(listener);
         final String cid = UUID.randomUUID().toString();
-        final SubRegistration registration = new SubRegistration(cid, cacheId, true, sendSnapshot, SubscriptionMode.FULL, null);
+        final SubRegistration registration = new SubRegistration(cid, cacheId, true, sendSnapshot, SubscriptionMode.FULL, null, onState);
         subscriptions.add(registration);
         final CompletableFuture<Void> ack = new CompletableFuture<>();
         pendingSubscribeAcks.put(cid, ack);
@@ -715,6 +730,7 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
                     reconnecting = false;
                     reconnectAttempts = 0;
                     nextWarmupProbeAtNanos = 0L;
+                    notifyState(ConnectionState.CONNECTED);
                     resubscribeAll();
                 }
                 return;
@@ -727,6 +743,7 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
             if (!reconnecting) {
                 reconnecting = true;
                 failAllPending(new IllegalStateException("gateway connection lost; reconnecting"));
+                notifyState(ConnectionState.DISCONNECTED);
                 gatewayClient.requestReconnect();
             }
             // Prompt the gateway to (re)create our response publication so the response subscription
@@ -743,6 +760,29 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
             // Never let the monitor task die; it must keep running for the client's lifetime.
             LOG.log(System.Logger.Level.WARNING, "Connection monitor iteration failed", t);
         }
+    }
+
+    private void notifyState(ConnectionState state) {
+        for (SubRegistration reg : subscriptions) {
+            try {
+                reg.onState.accept(state);
+            } catch (RuntimeException e) {
+                LOG.log(System.Logger.Level.WARNING, "Connection state listener failed", e);
+            }
+        }
+    }
+
+    /**
+     * Whether an update is part of a hydration snapshot. Those are stamped with the id of the subscription
+     * that asked for them, and live updates with the id of the command that caused them.
+     */
+    private boolean isSnapshot(boolean counters, String cacheId, String correlationId) {
+        for (SubRegistration reg : subscriptions) {
+            if (reg.counters == counters && reg.correlationId.equals(correlationId) && reg.cacheId.equals(cacheId)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -772,8 +812,20 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
     // --- Transport-neutral subscriptions (CacheTransport) ---
 
     @Override
+    public AutoCloseable subscribeCacheUpdates(String cacheId, boolean hydrate, Consumer<CacheUpdateEvent> listener,
+                                               Consumer<ConnectionState> onState) {
+        return subscribe(cacheId, hydrate, SubscriptionMode.FULL, null, listener, onState);
+    }
+
+    @Override
     public AutoCloseable subscribeCacheUpdates(String cacheId, boolean hydrate, Consumer<CacheUpdateEvent> listener) {
         return subscribe(cacheId, hydrate, listener);
+    }
+
+    @Override
+    public AutoCloseable subscribeCounterUpdates(String cacheId, boolean hydrate, Consumer<CounterUpdateEvent> listener,
+                                               Consumer<ConnectionState> onState) {
+        return subscribeCounter(cacheId, hydrate, listener, onState);
     }
 
     @Override
@@ -806,7 +858,8 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
 
     /** An active subscription's parameters, retained so it can be replayed after a reconnect. */
     private record SubRegistration(String correlationId, String cacheId, boolean counters,
-                                   boolean sendSnapshot, SubscriptionMode mode, String key) {
+                                   boolean sendSnapshot, SubscriptionMode mode, String key,
+                                   Consumer<ConnectionState> onState) {
     }
 
     private final class EntriesAccumulator {
@@ -1185,6 +1238,7 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
                 event.setItemKey(key);
                 event.setItemValue(value);
                 event.setRequestId(correlationId);
+                event.setSnapshot(isSnapshot(false, cacheId, correlationId));
                 for (Consumer<CacheUpdateEvent> sub : cacheSubs) {
                     sub.accept(event);
                 }
@@ -1197,6 +1251,7 @@ public class AeronGatewayClient implements CacheTransport, AutoCloseable {
                 event.setItemKey(key);
                 event.setItemValue(value == null || value.isEmpty() ? null : parseLong(value));
                 event.setRequestId(correlationId);
+                event.setSnapshot(isSnapshot(true, cacheId, correlationId));
                 for (Consumer<CounterUpdateEvent> sub : counterSubs) {
                     sub.accept(event);
                 }

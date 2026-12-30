@@ -69,6 +69,20 @@ public interface CacheTransport {
      */
     AutoCloseable subscribeCacheUpdates(String cacheId, boolean hydrate, Consumer<CacheUpdateEvent> listener);
 
+    /**
+     * As {@link #subscribeCacheUpdates(String, boolean, Consumer)}, also reporting connection changes to
+     * {@code onState} so the caller can tell when updates may have been missed.
+     * <p>
+     * The default implementation is for transports that cannot observe their connection, and never calls
+     * {@code onState}. Every transport in this library overrides it.
+     *
+     * @see ConnectionState
+     */
+    default AutoCloseable subscribeCacheUpdates(String cacheId, boolean hydrate, Consumer<CacheUpdateEvent> listener,
+                                                Consumer<ConnectionState> onState) {
+        return subscribeCacheUpdates(cacheId, hydrate, listener);
+    }
+
     // ------------------------------------------------------------------ counter ops
 
     CreateResponse createCounterCache(String cacheId) throws Exception;
@@ -115,6 +129,20 @@ public interface CacheTransport {
      * @return a handle that unsubscribes when {@link AutoCloseable#close() closed}.
      */
     AutoCloseable subscribeCounterUpdates(String cacheId, boolean hydrate, Consumer<CounterUpdateEvent> listener);
+
+    /**
+     * As {@link #subscribeCounterUpdates(String, boolean, Consumer)}, also reporting connection changes to
+     * {@code onState} so the caller can tell when updates may have been missed.
+     * <p>
+     * The default implementation is for transports that cannot observe their connection, and never calls
+     * {@code onState}. Every transport in this library overrides it.
+     *
+     * @see ConnectionState
+     */
+    default AutoCloseable subscribeCounterUpdates(String cacheId, boolean hydrate, Consumer<CounterUpdateEvent> listener,
+                                                Consumer<ConnectionState> onState) {
+        return subscribeCounterUpdates(cacheId, hydrate, listener);
+    }
 
     // ------------------------------------------------------------------ embedded caches
 

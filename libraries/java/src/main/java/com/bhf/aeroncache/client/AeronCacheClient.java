@@ -648,6 +648,12 @@ public class AeronCacheClient implements CacheTransport {
      *             counter subscriptions.)
      */
     public ReconnectingWebSocket subscribeCounter(String cacheIds, boolean hydrate, String keys, WebSocket.Listener listener) {
+        return subscribeCounter(cacheIds, hydrate, keys, listener, state -> { });
+    }
+
+    /** @param onState told of each connect and involuntary disconnect; see {@link ConnectionState}. */
+    public ReconnectingWebSocket subscribeCounter(String cacheIds, boolean hydrate, String keys,
+                                                  WebSocket.Listener listener, Consumer<ConnectionState> onState) {
         String finalWsUrl = wsUrl;
         String prefix = hydrate ? "/api/ws/v1/counter/hydrate" : "/api/ws/v1/counter";
 
@@ -661,7 +667,7 @@ public class AeronCacheClient implements CacheTransport {
         }
 
         URI uri = URI.create(finalWsUrl + prefix + "/" + cacheIds + wsQuery(keys, null));
-        return new ReconnectingWebSocket(httpClient, uri, listener);
+        return new ReconnectingWebSocket(httpClient, uri, listener, onState);
     }
 
     public EmbeddedCounterCache getCounterCache(String cacheId) {
@@ -683,6 +689,12 @@ public class AeronCacheClient implements CacheTransport {
      *             events). Pass {@code null} for the server default.
      */
     public ReconnectingWebSocket subscribe(String cacheIds, boolean hydrate, String keys, String mode, WebSocket.Listener listener) {
+        return subscribe(cacheIds, hydrate, keys, mode, listener, state -> { });
+    }
+
+    /** @param onState told of each connect and involuntary disconnect; see {@link ConnectionState}. */
+    public ReconnectingWebSocket subscribe(String cacheIds, boolean hydrate, String keys, String mode,
+                                           WebSocket.Listener listener, Consumer<ConnectionState> onState) {
         String finalWsUrl = wsUrl;
         String prefix = hydrate ? "/api/ws/v1/cache/hydrate" : "/api/ws/v1/cache";
 
@@ -696,7 +708,7 @@ public class AeronCacheClient implements CacheTransport {
         }
 
         URI uri = URI.create(finalWsUrl + prefix + "/" + cacheIds + wsQuery(keys, mode));
-        return new ReconnectingWebSocket(httpClient, uri, listener);
+        return new ReconnectingWebSocket(httpClient, uri, listener, onState);
     }
 
     /**
@@ -727,6 +739,12 @@ public class AeronCacheClient implements CacheTransport {
 
     @Override
     public AutoCloseable subscribeCacheUpdates(String cacheId, boolean hydrate, Consumer<CacheUpdateEvent> listener) {
+        return subscribeCacheUpdates(cacheId, hydrate, listener, state -> { });
+    }
+
+    @Override
+    public AutoCloseable subscribeCacheUpdates(String cacheId, boolean hydrate, Consumer<CacheUpdateEvent> listener,
+                                               Consumer<ConnectionState> onState) {
         AeronCacheSubscriber subscriber = new AeronCacheSubscriber() {
             @Override
             public void onAfterUpdate(CacheUpdateEvent event) {
@@ -735,12 +753,18 @@ public class AeronCacheClient implements CacheTransport {
                 }
             }
         };
-        ReconnectingWebSocket ws = subscribe(cacheId, hydrate, subscriber);
+        ReconnectingWebSocket ws = subscribe(cacheId, hydrate, null, null, subscriber, onState);
         return ws::close;
     }
 
     @Override
     public AutoCloseable subscribeCounterUpdates(String cacheId, boolean hydrate, Consumer<CounterUpdateEvent> listener) {
+        return subscribeCounterUpdates(cacheId, hydrate, listener, state -> { });
+    }
+
+    @Override
+    public AutoCloseable subscribeCounterUpdates(String cacheId, boolean hydrate, Consumer<CounterUpdateEvent> listener,
+                                               Consumer<ConnectionState> onState) {
         CounterCacheSubscriber subscriber = new CounterCacheSubscriber() {
             @Override
             public void onAfterUpdate(CounterUpdateEvent event) {
@@ -749,7 +773,7 @@ public class AeronCacheClient implements CacheTransport {
                 }
             }
         };
-        ReconnectingWebSocket ws = subscribeCounter(cacheId, hydrate, subscriber);
+        ReconnectingWebSocket ws = subscribeCounter(cacheId, hydrate, null, subscriber, onState);
         return ws::close;
     }
 
