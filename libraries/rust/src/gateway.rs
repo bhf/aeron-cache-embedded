@@ -1815,4 +1815,77 @@ mod tests {
 
         assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
     }
+
+    fn encode_stream_update(cache_id: &str, key: &str, value: &str) -> Vec<u8> {
+        use gateway_stream_update_codec::encoder::GatewayStreamUpdateEncoder;
+        let mut buf = vec![0u8; 256];
+        let mut enc = GatewayStreamUpdateEncoder::default()
+            .wrap(WriteBuf::new(&mut buf), message_header_codec::ENCODED_LENGTH);
+        enc = enc.header(0).parent().unwrap();
+        enc.event_type(update_event_type::UpdateEventType::ADD_ITEM);
+        enc.cache_id(cache_id);
+        enc.key(key);
+        enc.value(value);
+        enc.correlation_id("c");
+        let len = message_header_codec::ENCODED_LENGTH + enc.encoded_length();
+        buf.truncate(len);
+        buf
+    }
+
+    /// The gateway discards updates for a client that is too slow to read them, so the supervisor must
+    /// not rest while there are more. Resting 1 ms for every [`FRAGMENT_LIMIT`], this takes over 6 s.
+    #[test]
+    fn reads_a_backlog_without_resting() {
+        const UPDATES: usize = 100_000;
+        const LIMIT: Duration = Duration::from_secs(3);
+
+        let driver = rusteron_media_driver::testing::EmbeddedDriver::launch().unwrap();
+        let connect = |dir: &str| {
+            let ctx = AeronContext::new().unwrap();
+            ctx.set_dir(&cformat!("{dir}")).unwrap();
+            let aeron = Aeron::new(&ctx).unwrap();
+            aeron.start().unwrap();
+            (ctx, aeron)
+        };
+        let publish = |aeron: &Aeron, stream_id: i32| {
+            aeron.async_add_publication(&cformat!("aeron:ipc"), stream_id).unwrap()
+                .poll_blocking(Duration::from_secs(5)).unwrap()
+        };
+        let (_ctx, aeron) = connect(driver.dir());
+        let subscribe = |stream_id: i32| {
+            aeron.async_add_subscription(&cformat!("aeron:ipc"), stream_id, Handlers::NONE, Handlers::NONE).unwrap()
+                .poll_blocking(Duration::from_secs(5)).unwrap()
+        };
+        let responses = subscribe(1);
+        let _requests = subscribe(2);
+        let requests = Arc::new(Mutex::new(publish(&aeron, 2)));
+
+        let shared = Arc::new(Shared::new());
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = received.clone();
+        shared.cache_listeners.lock().unwrap().insert("cache".to_string(), vec![Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })]);
+
+        let running = Arc::new(AtomicBool::new(true));
+        let (dir, stop) = (driver.dir().to_string(), running.clone());
+        let gateway = std::thread::spawn(move || {
+            let (_ctx, aeron) = connect(&dir);
+            let publication = Arc::new(Mutex::new(publish(&aeron, 1)));
+            let start = Instant::now();
+            let sent = (0..UPDATES).try_for_each(|i| {
+                let frame = encode_stream_update("cache", &i.to_string(), "value");
+                let left = LIMIT.saturating_sub(start.elapsed());
+                offer_frame(&publication, &frame, left).map_err(|e| e.to_string())
+            });
+            while sent.is_ok() && received.load(Ordering::Relaxed) < UPDATES && start.elapsed() < LIMIT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            stop.store(false, Ordering::Release);
+            (received.load(Ordering::Relaxed), start.elapsed())
+        });
+        supervise(&aeron, TransportMedia::Ipc, None, 2, None, 1, responses, requests, shared, running);
+        let (received, elapsed) = gateway.join().unwrap();
+        assert_eq!(received, UPDATES, "in {elapsed:?}");
+    }
 }
