@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "com.bhf.aeroncache"
-version = "1.0.7"
+version = "1.0.8"
 
 repositories {
     // Google's mirror of Maven Central, tried first because Central rate-limits CI (HTTP 429).
