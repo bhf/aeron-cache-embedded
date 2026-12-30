@@ -24,6 +24,7 @@ use crate::{
 };
 use rusteron_client::*;
 use std::collections::HashMap;
+use crate::transport::{ConnectionState, StateHandler};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -282,6 +283,24 @@ impl Shared {
         }
         self.pending_sub_ack.lock().unwrap().clear();
     }
+
+    /// Report a connection change to every active subscription.
+    fn notify_state(&self, state: ConnectionState) {
+        // Collected first so that no lock is held while calling out.
+        let handlers: Vec<StateHandler> =
+            self.subscriptions.lock().unwrap().iter().map(|reg| reg.on_state.clone()).collect();
+        for handler in handlers {
+            handler(state);
+        }
+    }
+
+    /// Whether an update is part of a hydration snapshot. Those are stamped with the id of the
+    /// subscription that asked for them, and live updates with the id of the command that caused them.
+    fn is_snapshot(&self, counters: bool, cache_id: &str, correlation_id: &str) -> bool {
+        self.subscriptions.lock().unwrap().iter().any(|reg| {
+            reg.counters == counters && reg.correlation_id == correlation_id && reg.cache_id == cache_id
+        })
+    }
 }
 
 /// An active subscription's parameters, retained so it can be replayed after a reconnect.
@@ -292,6 +311,7 @@ struct GatewaySubRegistration {
     hydrate: bool,
     mode: subscription_mode::SubscriptionMode,
     key: String,
+    on_state: StateHandler,
 }
 
 /// The poll thread's view of the connection, driving reconnection.
@@ -758,6 +778,16 @@ impl AeronGatewayClient {
     where
         F: Fn(CacheUpdateEvent) + Send + Sync + 'static,
     {
+        self.subscribe_observed(cache_id, hydrate, mode, key, listener, Arc::new(|_| {}))
+    }
+
+    /// As [`Self::subscribe_with`], also reporting connection changes to `on_state` so the caller can tell when
+    /// updates may have been missed (see [`ConnectionState`]).
+    pub fn subscribe_observed<F>(&self, cache_id: &str, hydrate: bool, mode: Option<&str>, key: Option<&str>, listener: F, on_state: StateHandler) -> Result<GatewaySubscription, Box<dyn Error>>
+    where
+        F: Fn(CacheUpdateEvent) + Send + Sync + 'static,
+    {
+        on_state(ConnectionState::Connected);
         self.shared.cache_listeners.lock().unwrap()
             .entry(cache_id.to_string()).or_default().push(Arc::new(listener));
         let cid = new_correlation_id();
@@ -769,6 +799,7 @@ impl AeronGatewayClient {
             hydrate,
             mode: resolved_mode,
             key: key.unwrap_or("").to_string(),
+            on_state,
         });
         self.send_subscribe(&cid, cache_id, hydrate, false, resolved_mode, key.unwrap_or(""))?;
         Ok(GatewaySubscription {
@@ -791,6 +822,16 @@ impl AeronGatewayClient {
     where
         F: Fn(CounterUpdateEvent) + Send + Sync + 'static,
     {
+        self.subscribe_counter_observed(cache_id, hydrate, listener, Arc::new(|_| {}))
+    }
+
+    /// As [`Self::subscribe_counter_ext`], also reporting connection changes to `on_state` so the caller can tell when
+    /// updates may have been missed (see [`ConnectionState`]).
+    pub fn subscribe_counter_observed<F>(&self, cache_id: &str, hydrate: bool, listener: F, on_state: StateHandler) -> Result<GatewaySubscription, Box<dyn Error>>
+    where
+        F: Fn(CounterUpdateEvent) + Send + Sync + 'static,
+    {
+        on_state(ConnectionState::Connected);
         self.shared.counter_listeners.lock().unwrap()
             .entry(cache_id.to_string()).or_default().push(Arc::new(listener));
         // Patch mode is cache-only; counter caches always subscribe in FULL mode with no key filter.
@@ -802,6 +843,7 @@ impl AeronGatewayClient {
             hydrate,
             mode: subscription_mode::SubscriptionMode::FULL,
             key: String::new(),
+            on_state,
         });
         self.send_subscribe(&cid, cache_id, hydrate, true, subscription_mode::SubscriptionMode::FULL, "")?;
         Ok(GatewaySubscription {
@@ -1103,9 +1145,11 @@ fn supervise(
                 ConnState::Connected if fully => ConnState::Connected,
                 ConnState::Connected => {
                     shared.fail_all("gateway connection lost; reconnecting");
+                    shared.notify_state(ConnectionState::Disconnected);
                     ConnState::LostGrace(Instant::now())
                 }
                 ConnState::LostGrace(_) if fully => {
+                    shared.notify_state(ConnectionState::Connected);
                     resubscribe_all(&publication, &shared);
                     backoff.reset();
                     ConnState::Connected
@@ -1133,6 +1177,7 @@ fn supervise(
                 }
                 ConnState::LostGrace(since) => ConnState::LostGrace(since),
                 ConnState::Rebuilt if fully => {
+                    shared.notify_state(ConnectionState::Connected);
                     resubscribe_all(&publication, &shared);
                     backoff.reset();
                     ConnState::Connected
@@ -1290,6 +1335,7 @@ fn decode_bulk_response(header: message_header_codec::decoder::MessageHeaderDeco
 fn dispatch_stream_update(shared: &Shared, event_type: &str, cache_id: &str, key: &str, value: &str, correlation_id: &str) {
     let opt_key = if key.is_empty() { None } else { Some(key.to_string()) };
     {
+        let snapshot = shared.is_snapshot(false, cache_id, correlation_id);
         let listeners = shared.cache_listeners.lock().unwrap();
         if let Some(list) = listeners.get(cache_id) {
             let event = CacheUpdateEvent {
@@ -1298,11 +1344,13 @@ fn dispatch_stream_update(shared: &Shared, event_type: &str, cache_id: &str, key
                 item_key: opt_key.clone(),
                 item_value: if value.is_empty() { None } else { Some(value.to_string()) },
                 request_id: correlation_id.to_string(),
+                snapshot,
             };
             for l in list.iter() { l(event.clone()); }
         }
     }
     {
+        let snapshot = shared.is_snapshot(true, cache_id, correlation_id);
         let listeners = shared.counter_listeners.lock().unwrap();
         if let Some(list) = listeners.get(cache_id) {
             let event = CounterUpdateEvent {
@@ -1311,6 +1359,7 @@ fn dispatch_stream_update(shared: &Shared, event_type: &str, cache_id: &str, key
                 item_key: opt_key,
                 item_value: value.parse::<i64>().ok(),
                 request_id: correlation_id.to_string(),
+                snapshot,
             };
             for l in list.iter() { l(event.clone()); }
         }
